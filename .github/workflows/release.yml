@@ -26,8 +26,9 @@ jobs:
       - name: Stamp the public release repository
         shell: python
         run: |
-          import os
+          import os, sys
           from pathlib import Path
+          sys.path.insert(0, str(Path.cwd()))
           Path('autotik/release_config.py').write_text('DEFAULT_GITHUB_REPO = ' + repr(os.environ['GITHUB_REPOSITORY']) + '\n', encoding='utf-8')
           import autotik
           with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as f:
