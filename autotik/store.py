@@ -3,6 +3,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import uuid
+import time
 
 from .models import DEFAULT_SETTINGS, AppError, parse_proxy
 from .security import SecretBox
@@ -43,10 +44,23 @@ class Store:
         for name, declaration in (("run_id", "TEXT DEFAULT ''"), ("checkpoint", "TEXT DEFAULT ''")):
             if name not in columns:
                 self.db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {declaration}')
+        if "workflow" not in {r[1] for r in self.db.execute('PRAGMA table_info(accounts)')}:
+            self.db.execute("ALTER TABLE accounts ADD COLUMN workflow TEXT DEFAULT 'full'")
+        if "opened" not in {r[1] for r in self.db.execute('PRAGMA table_info(sessions)')}:
+            self.db.execute("ALTER TABLE sessions ADD COLUMN opened REAL DEFAULT 0")
         # A crash must never silently release browser/proxy ownership or retry a submitted post.
         self.db.execute("UPDATE jobs SET state='interrupted',updated=CURRENT_TIMESTAMP WHERE state IN ('queued','running')")
         self.db.execute("DELETE FROM media_claims WHERE state='reserved' AND job_id IN (SELECT id FROM jobs WHERE state='interrupted')")
         self.db.commit()
+        bootstrap = self.path.parent / "mail-bootstrap.enc"
+        if bootstrap.is_file():
+            self.save_settings({"mail_api_key": self.vault.unseal(bootstrap.read_text(encoding="ascii"))})
+            bootstrap.unlink()
+        machine_bootstrap = self.path.parent / "mail-bootstrap-machine.enc"
+        if machine_bootstrap.is_file():
+            from .security import unseal
+            self.save_settings({"mail_api_key": unseal(machine_bootstrap.read_text(encoding="ascii"))})
+            machine_bootstrap.unlink()
 
     def close(self):
         with self.guard:
@@ -95,7 +109,7 @@ class Store:
         return next((r for r in self.accounts() if r["key"] == key), None)
 
     def update(self, key, **fields):
-        allowed = {"profile_id", "profile_name", "status", "info", "proxy", "media_dir"}
+        allowed = {"profile_id", "profile_name", "status", "info", "proxy", "media_dir", "workflow"}
         if not fields or set(fields) - allowed:
             raise ValueError("Invalid account fields")
         if "proxy" in fields:
@@ -136,12 +150,37 @@ class Store:
 
     def save_session(self, profile_id, cdp):
         with self.guard, self.db:
-            self.db.execute("INSERT OR REPLACE INTO sessions VALUES(?,?)", (profile_id, cdp))
+            self.db.execute("INSERT OR REPLACE INTO sessions(profile_id,cdp,opened) VALUES(?,?,?)", (profile_id, cdp, time.time()))
 
     def session(self, profile_id):
         with self.guard:
             row = self.db.execute("SELECT cdp FROM sessions WHERE profile_id=?", (profile_id,)).fetchone()
             return row[0] if row else None
+
+    def sessions(self):
+        with self.guard:
+            return [dict(r) for r in self.db.execute("SELECT * FROM sessions")]
+
+    def externally_closed(self, profile_id, expected_cdp):
+        with self.guard, self.db:
+            current = self.db.execute("SELECT cdp FROM sessions WHERE profile_id=?", (profile_id,)).fetchone()
+            if not current or current[0] != expected_cdp:
+                return False
+            leases = list(self.db.execute("SELECT owner FROM leases WHERE resource=?", ("profile:" + profile_id,)))
+            for lease in leases:
+                row = self.db.execute("SELECT state FROM jobs WHERE id=?", (lease[0],)).fetchone()
+                if row and row[0] in ("running", "queued", "update_wait"):
+                    return False
+            for lease in leases:
+                self.db.execute("DELETE FROM leases WHERE owner=?", (lease[0],))
+                self.db.execute("UPDATE jobs SET state='closed',detail='Đã tự đóng cửa sổ profile' WHERE id=?", (lease[0],))
+            self.db.execute("DELETE FROM sessions WHERE profile_id=?", (profile_id,))
+            self.db.execute("UPDATE accounts SET status='Profile đã đóng' WHERE profile_id=?", (profile_id,))
+            return True
+
+    def delete_account(self, key):
+        with self.guard, self.db:
+            self.db.execute("DELETE FROM accounts WHERE key=?", (key,))
 
     def remove_session(self, profile_id):
         with self.guard, self.db:

@@ -35,7 +35,7 @@ def main():
         for theme in ("dark", "light"):
             window.inputs["theme"][1].setCurrentIndex(window.inputs["theme"][1].findData(theme))
             assert window.save_settings(quiet=True)
-            for index in range(6):
+            for index in range(window.stack.count()):
                 QTest.mouseClick(window.nav[index], Qt.LeftButton)
                 app.processEvents()
                 assert window.stack.currentIndex() == index
@@ -59,7 +59,7 @@ def main():
         assert window.size().width() <= 1050, f"Window forced too wide: {window.size().width()}"
         window.close()
         store.close()
-        report = {"native_qt": True, "themes": 2, "pages": 6, "screenshots": captures,
+        report = {"native_qt": True, "themes": 2, "pages": window.stack.count(), "screenshots": captures,
                   "selection": "passed", "search": "passed", "settings_persist": "passed",
                   "web_kit_gates": "not run: native Qt; kit download unavailable"}
         (output / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

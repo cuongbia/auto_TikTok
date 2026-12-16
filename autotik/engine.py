@@ -98,6 +98,7 @@ class Engine:
         for job in self.store.resume_jobs(run_id):
             account = self.store.account(job["account_key"])
             if account and account["profile_id"]:
+                account["_job_mode"] = job["mode"]
                 entries.append((account, job["id"]))
         if run["paused"]:
             self.control.paused.set()
@@ -127,7 +128,9 @@ class Engine:
         try:
             self.store.run_state(self.run_id, "active", self.control.paused.is_set())
             for account in accounts:
-                job = self.store.new_job(account["key"], mode, self.run_id)
+                job_mode = account.get("workflow", "full") if mode == "assigned" else mode
+                account = dict(account, _job_mode=job_mode)
+                job = self.store.new_job(account["key"], job_mode, self.run_id)
                 pending.append((account, job))
                 self.report(account["key"], "Đang chờ profile/proxy rảnh")
             with ThreadPoolExecutor(max_workers=self.settings["threads"]) as pool:
@@ -150,7 +153,7 @@ class Engine:
                             if self.store.acquire(resources_for(account), job):
                                 slot = slots.pop(0)
                                 pending.remove((account, job))
-                                active[pool.submit(self._worker, account, job, mode, slot)] = slot
+                                active[pool.submit(self._worker, account, job, account.get("_job_mode", mode), slot)] = slot
                         # Persistent/manual leases need an explicit close, rather than waiting forever.
                         if pending and not active:
                             for account, job in pending:

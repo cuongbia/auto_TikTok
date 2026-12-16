@@ -9,13 +9,15 @@ import uuid
 import time
 
 from PySide6.QtCore import (Qt, Signal, QObject, QRunnable, QThreadPool, QAbstractTableModel,
-                            QModelIndex, QSize, QTimer, QUrl)
+                            QModelIndex, QSize, QTimer, QUrl, QEvent, QItemSelectionModel)
 from PySide6.QtGui import QPixmap, QIcon, QPalette, QColor
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QFrame, QHBoxLayout, QVBoxLayout,
     QFormLayout, QLabel, QPushButton, QStackedWidget, QTableView, QAbstractItemView, QHeaderView,
     QLineEdit, QPlainTextEdit, QSpinBox, QComboBox, QCheckBox, QFileDialog, QMessageBox, QDialog,
-    QDialogButtonBox, QGroupBox, QScrollArea, QInputDialog, QSplitter)
+    QDialogButtonBox, QGroupBox, QScrollArea, QInputDialog, QSplitter, QMenu, QStyledItemDelegate,
+    QStyleOptionButton, QStyle)
+from concurrent.futures import ThreadPoolExecutor
 
 from .engine import Engine, resources_for
 from .gpm import GPM
@@ -23,6 +25,31 @@ from .models import AppError, parse_account, parse_proxy
 from .theme import stylesheet, SPACE, TOKENS
 from . import __version__
 from .updater import GitHubUpdates, repository, prepare_installer, launch_installer
+from .profiles import Profiles
+
+WORKFLOWS = {"full": "Toàn bộ quy trình", "interact": "Xem và tương tác", "upload": "Đăng bài"}
+
+
+class ProfileButtonDelegate(QStyledItemDelegate):
+    def __init__(self, window):
+        super().__init__(window.table)
+        self.window = window
+
+    def paint(self, painter, option, index):
+        button_option = QStyleOptionButton()
+        button_option.rect = option.rect.adjusted(5, 5, -5, -5)
+        button_option.text = str(index.data() or "Mở")
+        button_option.state = QStyle.State_Enabled if button_option.text in ("Mở", "Đóng") else QStyle.State_None
+        QApplication.style().drawControl(QStyle.CE_PushButton, button_option, painter)
+
+    def editorEvent(self, event, model, option, index):
+        activated = (event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton
+                     and option.rect.contains(event.position().toPoint())) or (
+                     event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Space, Qt.Key_Return))
+        if activated and index.data() in ("Mở", "Đóng"):
+            self.window.toggle_profile(model.rows[index.row()]["key"])
+            return True
+        return False
 
 
 def label(text, role=None):
@@ -72,7 +99,7 @@ class Bridge(QObject):
 
 class AccountModel(QAbstractTableModel):
     HEADERS = ["Chọn", "Avatar", "Profile", "ID nhập", "Email đăng nhập", "TikTok ID", "ID số",
-               "Follower", "Following", "Tổng tim", "Proxy", "Trạng thái", "Cập nhật"]
+               "Follower", "Following", "Tổng tim", "Proxy", "Trạng thái", "Cập nhật", "Quy trình", "Mở/Đóng"]
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -81,6 +108,8 @@ class AccountModel(QAbstractTableModel):
         self.requested = set()
         self.query = ""
         self.all_rows = []
+        self.open_profiles = set()
+        self.busy_profiles = set()
 
     def refresh(self, rows):
         self.all_rows = rows
@@ -153,7 +182,10 @@ class AccountModel(QAbstractTableModel):
         values = ["", "" if info.get("avatar") else "--", row["profile_name"] or "Chưa gắn",
                   row["account_id"], row["email"], info.get("username", "--"), info.get("user_id", "--"),
                   info.get("followers", "--"), info.get("following", "--"), info.get("likes", "--"),
-                  proxy.endpoint if proxy.raw else "Chưa gán", row["status"], info.get("updated", "--")]
+                  proxy.endpoint if proxy.raw else "Chưa gán", row["status"], info.get("updated", "--"),
+                  WORKFLOWS.get(row.get("workflow"), WORKFLOWS["full"]),
+                  "Chưa tạo" if not row["profile_id"] else "Đang chạy" if row["profile_id"] in self.busy_profiles
+                  else "Đóng" if row["profile_id"] in self.open_profiles else "Mở"]
         return str(values[col])
 
 
@@ -170,6 +202,8 @@ class MainWindow(QMainWindow):
         self.update_pending = False
         self.installing_update = False
         self.downloaded_update = None
+        self.monitor_busy = False
+        self.closed_observations = {}
         self.setWindowTitle("auto_TikTok")
         self.resize(1450, 900)
         self.setMinimumSize(1000, 680)
@@ -194,7 +228,7 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.nav = []
         pages = [("Tài khoản", self.accounts_page), ("Quy trình", self.workflow_page),
-                 ("Nội dung đăng", self.content_page), ("Profile và Proxy", self.profiles_page),
+                 ("Nội dung đăng", self.content_page),
                  ("Lịch sử", self.history_page), ("Cài đặt", self.settings_page)]
         for index, (title, factory) in enumerate(pages):
             nav = button(title, lambda checked=False, i=index: self.navigate(i), "nav")
@@ -207,7 +241,7 @@ class MainWindow(QMainWindow):
             layout.setSpacing(12)
             layout.addWidget(label(title, "title"))
             factory(layout)
-            if index in (1, 2, 5):
+            if title in ("Quy trình", "Nội dung đăng", "Cài đặt"):
                 scroll = QScrollArea()
                 scroll.setWidgetResizable(True)
                 scroll.setWidget(page)
@@ -219,7 +253,7 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(sidebar)
         root_layout.addWidget(self.stack, 1)
         self.setCentralWidget(root)
-        self.statusBar().showMessage("Sẵn sàng. Nhập tài khoản rồi gắn profile GPM.")
+        self.statusBar().showMessage("Sẵn sàng. Nhập tài khoản để tạo profile GPM tự động.")
         self.navigate(0)
         self.refresh()
         self.apply_theme()
@@ -227,12 +261,15 @@ class MainWindow(QMainWindow):
         self.update_timer.timeout.connect(lambda: self.check_updates(silent=True))
         self.update_timer.start(6 * 60 * 60 * 1000)
         QTimer.singleShot(3000, lambda: self.check_updates(silent=True))
+        self.profile_timer = QTimer(self)
+        self.profile_timer.timeout.connect(self.monitor_profiles)
+        self.profile_timer.start(3000)
 
     def navigate(self, index):
         self.stack.setCurrentIndex(index)
         for i, nav in enumerate(self.nav):
             nav.setChecked(i == index)
-        if index == 4:
+        if index == 3:
             self.refresh_history()
 
     def row(self, *widgets):
@@ -247,7 +284,6 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.summary)
         layout.addLayout(self.row(button("Nhập tài khoản", self.import_accounts, "primary"),
             button("Chọn tất cả", lambda: self.select_all(True)), button("Bỏ chọn", lambda: self.select_all(False)),
-            button("Gắn profile", self.bind_profile), button("Tạo profile", self.create_profiles),
             button("Xuất dữ liệu", self.export_accounts)))
         self.search = QLineEdit()
         self.search.setPlaceholderText("Tìm ID, email, profile hoặc trạng thái...")
@@ -263,24 +299,23 @@ class MainWindow(QMainWindow):
         self.table.setIconSize(QSize(32, 32))
         self.table.verticalHeader().setDefaultSectionSize(44)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-        for i, width in enumerate([50, 65, 150, 120, 210, 130, 150, 90, 90, 95, 145, 320, 190]):
+        for i, width in enumerate([50, 65, 150, 120, 210, 130, 150, 90, 90, 95, 145, 320, 190, 165, 105]):
             self.table.setColumnWidth(i, width)
         self.table.doubleClicked.connect(lambda _: self.account_details())
+        self.table.setItemDelegateForColumn(14, ProfileButtonDelegate(self))
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.account_menu)
+        # The per-row open/close action stays visible even when wide data columns scroll.
+        self.table.horizontalHeader().moveSection(14, 2)
         layout.addWidget(self.table, 1)
-        layout.addLayout(self.row(button("Đăng nhập tự động", lambda: self.start("login")),
-            button("Đăng nhập thủ công", lambda: self.start("manual")),
-            button("Lấy thông tin", lambda: self.start("info")),
-            button("Đóng profile đã chọn", self.close_profiles)))
-        self.mode = QComboBox()
-        for text, data in [("Toàn bộ quy trình", "full"), ("Chỉ xem & tương tác", "interact"), ("Chỉ đăng bài", "upload")]:
-            self.mode.addItem(text, data)
-        self.run_button = button("Chạy đã chọn", lambda: self.start(self.mode.currentData()), "primary")
+        self.run_button = button("Chạy đã chọn", lambda: self.start("assigned"), "primary")
         self.pause_button = button("Tạm dừng", self.pause)
         self.stop_button = button("Dừng", self.stop, "danger")
         self.pause_button.setEnabled(False)
         self.stop_button.setEnabled(False)
-        layout.addLayout(self.row(self.mode, self.run_button, self.pause_button, self.stop_button,
+        layout.addLayout(self.row(self.run_button, self.pause_button, self.stop_button,
             button("Thư mục riêng", self.account_folder)))
+        layout.addWidget(label("Chuột phải vào dòng để đổi proxy, xóa profile, chọn quy trình, mở profile, lấy thông tin hoặc đăng nhập.", "subtitle"))
 
     def form_group(self, title):
         group = QGroupBox(title)
@@ -408,10 +443,9 @@ class MainWindow(QMainWindow):
         form.addRow("Đường dẫn GPM", self.browse_field("gpm_path", True))
         form.addRow("Local API", self.input("gpm_url"))
         form.addRow("Loại GPM", self.input("gpm_mode", "combo", [("Tự nhận diện", "auto"), ("GPM cũ (v3)", "legacy"), ("GPM Global (v1)", "global")]))
-        form.addRow("Chrome core khi tạo profile", self.input("browser_version"))
+        form.addRow("Chrome core khi tạo profile", label("Ngẫu nhiên từ các Chrome core đã cài trong GPM"))
         layout.addWidget(group)
         group, form = self.form_group("Email và giao diện")
-        form.addRow("API key 1Mail / Hotmail", self.input("mail_api_key", "password"))
         form.addRow("Thời gian chờ OTP (giây)", self.input("otp_timeout", "spin", minimum=30, maximum=600))
         form.addRow("Giao diện", self.input("theme", "combo", [("Tối", "dark"), ("Sáng", "light")]))
         layout.addWidget(group)
@@ -468,10 +502,15 @@ class MainWindow(QMainWindow):
 
     def refresh(self):
         rows = self.store.accounts()
-        self.model.refresh(rows)
         leases = self.store.leases()
+        self.model.open_profiles = {r["resource"][8:] for r in leases if r["resource"].startswith("profile:")}
+        with self.store.guard:
+            running = {r[0] for r in self.store.db.execute("SELECT id FROM jobs WHERE state IN ('running','queued','update_wait')")}
+        self.model.busy_profiles = {r["resource"][8:] for r in leases if r["resource"].startswith("profile:") and r["owner"] in running}
+        self.model.refresh(rows)
         self.summary.setText(f"{len(rows)} tài khoản  |  {self.settings['threads']} luồng tối đa  |  {len({r['owner'] for r in leases})} phiên đang giữ profile/proxy")
-        self.proxy_list.setPlainText("\n".join(f"{p.endpoint}  |  {'Có link xoay' if p.rotate_url else 'Chưa có link xoay'}" for p in self.store.proxies()))
+        if hasattr(self, "proxy_list"):
+            self.proxy_list.setPlainText("\n".join(f"{p.endpoint}  |  {'Có link xoay' if p.rotate_url else 'Chưa có link xoay'}" for p in self.store.proxies()))
 
     def selected(self, required=True):
         keys = self.model.checked.copy()
@@ -510,7 +549,7 @@ class MainWindow(QMainWindow):
         QThreadPool.globalInstance().start(task)
 
     def import_accounts(self):
-        if self.engine and self.engine.running:
+        if self.busy or self.update_pending or (self.engine and self.engine.running):
             return self.error("Dừng lượt chạy trước khi nhập tài khoản.")
         dialog = QDialog(self)
         dialog.setWindowTitle("Nhập tài khoản")
@@ -534,8 +573,8 @@ class MainWindow(QMainWindow):
                             raise AppError(f"Dòng {number}: {exc}") from None
                 if not parsed:
                     raise AppError("Chưa có tài khoản để nhập.")
-                self.store.import_accounts(parsed)
-                self.refresh()
+                settings = self.collect_settings()
+                self.async_task(lambda: Profiles(self.store, settings).import_and_create(parsed), mutate=True)
             except AppError as exc:
                 self.error(str(exc))
         text.clear()
@@ -629,10 +668,11 @@ class MainWindow(QMainWindow):
         except AppError as exc:
             self.error(str(exc))
 
-    def delete_profile(self):
+    def delete_profile(self, accounts=None):
         try:
-            accounts = self.selected()
-            self.ensure_idle(accounts)
+            accounts = accounts if accounts is not None else self.selected()
+            if self.busy or self.update_pending or (self.engine and self.engine.running):
+                raise AppError("Dừng tác vụ trước khi xóa profile.")
             accounts = [a for a in accounts if a["profile_id"]]
             if not accounts:
                 raise AppError("Không có profile để xóa.")
@@ -642,8 +682,7 @@ class MainWindow(QMainWindow):
             settings = self.collect_settings()
             def remove():
                 for a in accounts:
-                    GPM(settings).delete(a["profile_id"])
-                    self.store.update(a["key"], profile_id="", profile_name="", status="Đã xóa profile GPM")
+                    Profiles(self.store, settings).delete(a)
             self.async_task(remove, mutate=True)
         except AppError as exc:
             self.error(str(exc))
@@ -707,14 +746,14 @@ class MainWindow(QMainWindow):
         except AppError as exc:
             self.error(str(exc))
 
-    def start(self, mode):
+    def start(self, mode, accounts=None):
         try:
             if self.busy or self.update_pending or (self.engine and self.engine.running):
                 raise AppError("Đang có tác vụ, đợi hoàn tất trước khi chạy lượt mới.")
-            accounts = self.selected()
+            accounts = accounts if accounts is not None else self.selected()
             if not self.save_settings(quiet=True):
                 return
-            if mode in ("full", "interact", "upload"):
+            if mode in ("full", "interact", "upload", "assigned"):
                 for a in accounts:
                     spec = parse_proxy(a["proxy"], allow_empty=True)
                     if not spec.raw or not spec.rotate_url:
@@ -880,6 +919,11 @@ class MainWindow(QMainWindow):
             self.error("Đang chuẩn bị cập nhật. Đợi quá trình lưu tiến độ hoàn tất.")
             event.ignore()
             return
+        self.profile_timer.stop()
+        if self.monitor_busy:
+            event.ignore()
+            QTimer.singleShot(200, self.close)
+            return
         if self.busy or (self.engine and self.engine.running):
             self.error("Đang có tác vụ. Bấm Dừng và đợi hoàn tất trước khi đóng app.")
             event.ignore()
@@ -888,6 +932,122 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         event.accept()
+
+    def menu_accounts(self, keys):
+        return [a for a in self.store.accounts() if a["key"] in keys]
+
+    def account_menu(self, position):
+        index = self.table.indexAt(position)
+        if not index.isValid():
+            return
+        clicked = self.model.rows[index.row()]["key"]
+        selected = {self.model.rows[i.row()]["key"] for i in self.table.selectionModel().selectedRows()}
+        if clicked in self.model.checked:
+            keys = set(self.model.checked)
+        elif clicked in selected:
+            keys = selected
+        else:
+            self.table.selectRow(index.row())
+            keys = {clicked}
+        menu = QMenu(self)
+        self.last_context_menu = menu
+        menu.addAction("Thêm / đổi proxy", lambda: self.edit_proxy(self.menu_accounts(keys)))
+        menu.addAction("Xóa profile khỏi GPM và app", lambda: self.delete_profile(self.menu_accounts(keys)))
+        workflows = menu.addMenu("Chọn quy trình chạy")
+        for mode, title in WORKFLOWS.items():
+            action = workflows.addAction(title)
+            action.setCheckable(True)
+            action.setChecked(all(a.get("workflow", "full") == mode for a in self.menu_accounts(keys)))
+            action.triggered.connect(lambda checked=False, m=mode: self.set_workflow(keys, m))
+        menu.addAction("Chạy quy trình đã chọn", lambda: self.start("assigned", self.menu_accounts(keys)))
+        menu.addSeparator()
+        menu.addAction("Mở profile", lambda: self.open_accounts(self.menu_accounts(keys)))
+        menu.addAction("Lấy thông tin", lambda: self.start("info", self.menu_accounts(keys)))
+        menu.addAction("Đăng nhập tự động", lambda: self.start("login", self.menu_accounts(keys)))
+        menu.exec(self.table.viewport().mapToGlobal(position))
+
+    def set_workflow(self, keys, mode):
+        try:
+            accounts = self.menu_accounts(keys)
+            self.ensure_idle(accounts)
+            for account in accounts:
+                self.store.update(account["key"], workflow=mode)
+            self.refresh()
+        except AppError as exc:
+            self.error(str(exc))
+
+    def edit_proxy(self, accounts):
+        try:
+            self.ensure_idle(accounts)
+            text, ok = QInputDialog.getMultiLineText(self, "Thêm / đổi proxy",
+                "Mỗi dòng IP:Port:tk:mk|link xoay. Một dòng áp dụng chung; nhiều dòng gán lần lượt cho tài khoản đã chọn.")
+            if not ok:
+                return
+            specs = [parse_proxy(line) for line in text.splitlines() if line.strip()]
+            if not specs:
+                raise AppError("Danh sách proxy trống.")
+            settings = self.collect_settings()
+            def apply():
+                service = Profiles(self.store, settings)
+                for i, account in enumerate(accounts):
+                    spec = specs[i % len(specs)]
+                    service.proxy(account, spec.raw + ("|" + spec.rotate_url if spec.rotate_url else ""))
+            self.async_task(apply, mutate=True)
+        except AppError as exc:
+            self.error(str(exc))
+
+    def toggle_profile(self, key):
+        account = self.store.account(key)
+        if not account:
+            return
+        if account["profile_id"] in self.model.open_profiles:
+            settings = self.collect_settings()
+            self.async_task(lambda: Profiles(self.store, settings).close(account))
+        else:
+            self.open_accounts([account])
+
+    def open_accounts(self, accounts):
+        if self.update_pending:
+            return
+        settings = self.collect_settings()
+        def apply():
+            service = Profiles(self.store, settings)
+            for account in accounts:
+                if not self.store.session(account["profile_id"]):
+                    service.open(account)
+        self.async_task(apply)
+
+    def monitor_profiles(self):
+        sessions = self.store.sessions()
+        if self.monitor_busy or not sessions or self.installing_update or self.update_pending:
+            return
+        self.monitor_busy = True
+        settings = dict(self.settings)
+        def check():
+            def one(session):
+                return session, GPM(settings).cdp_state(session["cdp"])
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                return list(pool.map(one, sessions))
+        task = Task(check)
+        self.tasks.add(task)
+        def result(values):
+            changed = False
+            for session, state in values:
+                identity = (session["profile_id"], session["cdp"])
+                if state == "closed" and time.time() - session.get("opened", 0) >= 10:
+                    self.closed_observations[identity] = self.closed_observations.get(identity, 0) + 1
+                else:
+                    self.closed_observations.pop(identity, None)
+                if self.closed_observations.get(identity, 0) >= 2:
+                    changed = self.store.externally_closed(session["profile_id"], session["cdp"]) or changed
+            if changed:
+                self.refresh()
+        def finished():
+            self.monitor_busy = False
+            self.tasks.discard(task)
+        task.signals.result.connect(result)
+        task.signals.finished.connect(finished)
+        QThreadPool.globalInstance().start(task)
 
     def check_updates(self, checked=False, silent=False):
         if self.busy or self.update_pending:
@@ -940,7 +1100,7 @@ class MainWindow(QMainWindow):
         self.async_task(lambda: GitHubUpdates(settings["github_repo"], settings["github_token"]).download(release, target), downloaded)
 
     def finish_update(self):
-        if not self.downloaded_update or self.busy:
+        if not self.downloaded_update or self.busy or self.monitor_busy:
             QTimer.singleShot(200, self.finish_update)
             return
         if self.engine and self.engine.running:

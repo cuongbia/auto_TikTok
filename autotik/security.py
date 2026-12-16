@@ -16,7 +16,7 @@ class Blob(ctypes.Structure):
     _fields_ = [("length", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_byte))]
 
 
-def _transform(value: bytes, decrypt=False) -> bytes:
+def _transform(value: bytes, decrypt=False, machine=False) -> bytes:
     if os.name != "nt":
         raise AppError("Kho bí mật hiện hỗ trợ Windows DPAPI.")
     buffer = ctypes.create_string_buffer(value)
@@ -30,7 +30,7 @@ def _transform(value: bytes, decrypt=False) -> bytes:
     method.restype = wintypes.BOOL
     kernel.LocalFree.argtypes = [ctypes.c_void_p]
     kernel.LocalFree.restype = ctypes.c_void_p
-    if not method(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(target)):
+    if not method(ctypes.byref(source), None, None, None, None, 5 if machine and not decrypt else 1, ctypes.byref(target)):
         raise AppError("Không đọc/ghi được kho bí mật Windows. Dùng đúng tài khoản Windows đã lưu.")
     try:
         return ctypes.string_at(target.data, target.length)
@@ -46,7 +46,11 @@ def unseal(value: str) -> str:
     return _transform(base64.b64decode(value), True).decode("utf-8") if value else ""
 
 
-def protect_file(path):
+def seal_machine(value: str) -> str:
+    return base64.b64encode(_transform(value.encode("utf-8"), machine=True)).decode("ascii")
+
+
+def protect_file(path, extra_user=None):
     """Remove inherited access and grant only the current Windows principal and SYSTEM."""
     if os.name != "nt":
         os.chmod(path, 0o600)
@@ -60,7 +64,10 @@ def protect_file(path):
     sid = next((row[1] for row in rows if len(row) > 1 and row[1].startswith("S-1-")), None)
     if not sid:
         raise AppError("Không xác định được SID Windows để bảo vệ khóa mã hóa.")
-    result = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:(F)", "*S-1-5-18:(F)"],
+    grants = [f"*{sid}:(F)", "*S-1-5-18:(F)"]
+    if extra_user:
+        grants.append(extra_user + ":(F)")
+    result = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", *grants],
                             capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:
         raise AppError("Không thiết lập được quyền riêng tư cho khóa mã hóa. Chưa lưu bí mật.")

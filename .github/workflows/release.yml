@@ -37,6 +37,10 @@ jobs:
         run: python -m unittest discover -s tests -p test_core.py -v
       - name: Test update and recovery
         run: python -m unittest discover -s tests -p test_updates.py -v
+      - name: Test account and profile management
+        run: python -m unittest discover -s tests -p test_profiles.py -v
+      - name: Test account table interactions
+        run: python -m unittest discover -s tests -p test_account_ui.py -v
       - name: Build both executables
         shell: cmd
         run: Build.bat

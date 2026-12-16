@@ -18,5 +18,5 @@ process = subprocess.run([str(executable), "--smoke-test", "--data-dir", str(dat
                          creationflags=subprocess.CREATE_NO_WINDOW)
 assert process.returncode == 0, f"EXE exited with code {process.returncode}"
 result = json.loads(receipt.read_text(encoding="utf-8"))
-assert result["pages"] == 6 and result["visible"] and result["live_actions"] == 0
+assert result["pages"] == 5 and result["visible"] and result["live_actions"] == 0
 print("EXE_SMOKE_OK " + json.dumps(result))

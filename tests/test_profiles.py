@@ -1,0 +1,181 @@
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import MagicMock, patch
+import requests
+
+from autotik.models import AppError, DEFAULT_SETTINGS, parse_account
+from autotik.store import Store
+from autotik.profiles import Profiles
+from autotik.gpm import GPM
+from autotik.engine import Engine, resources_for
+from autotik.cores import installed_versions
+from autotik.security import SecretBox, seal_machine
+
+
+class ProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.temp.name) / "test.db")
+        self.gpm = MagicMock()
+        self.service = Profiles(self.store, DEFAULT_SETTINGS, self.gpm)
+        self.credentials = [parse_account("one|one@example.com|pass"), parse_account("two|two@hotmail.com|mailpass|tikpass")]
+
+    def tearDown(self):
+        self.store.close()
+        self.temp.cleanup()
+
+    def account(self):
+        self.store.import_accounts(self.credentials[:1])
+        account = self.store.accounts()[0]
+        self.store.update(account["key"], profile_id="p1", profile_name="one")
+        return self.store.account(account["key"])
+
+    def test_import_creates_and_links_each_profile(self):
+        self.gpm.create.side_effect = [{"id": "p1"}, {"id": "p2"}]
+        outcomes = self.service.import_and_create(self.credentials)
+        rows = self.store.accounts()
+        self.assertEqual([r["profile_id"] for r in rows], ["p1", "p2"])
+        self.assertEqual(rows[1]["password"], "tikpass")
+        self.assertEqual(rows[1]["mail_password"], "mailpass")
+        self.assertEqual([r[1] for r in outcomes], ["created", "created"])
+        self.assertEqual([c.args[0] for c in self.gpm.create.call_args_list], ["one", "two"])
+
+    def test_reimport_keeps_existing_profile_and_rotation(self):
+        account = self.account()
+        self.store.update(account["key"], proxy="proxy:80:u:p|https://rotate.example/key")
+        self.service.import_and_create(self.credentials[:1])
+        self.gpm.create.assert_not_called()
+        self.assertEqual(self.store.account(account["key"])["proxy"], "proxy:80:u:p|https://rotate.example/key")
+
+    def test_failed_create_retains_credentials_and_prior_success(self):
+        self.gpm.create.side_effect = [{"id": "p1"}, AppError("not confirmed")]
+        with self.assertRaises(AppError):
+            self.service.import_and_create(self.credentials)
+        self.assertEqual([r["profile_id"] for r in self.store.accounts()], ["p1", ""])
+
+    def test_open_close_records_and_releases_only_its_resources(self):
+        account = self.account()
+        self.gpm.start.return_value = "http://127.0.0.1:12345"
+        self.service.open(account)
+        self.assertEqual(self.store.session("p1"), "http://127.0.0.1:12345")
+        self.assertTrue(self.store.leases())
+        self.service.close(account)
+        self.assertIsNone(self.store.session("p1"))
+        self.assertEqual(self.store.leases(), [])
+
+    def test_failed_ready_does_not_close_existing_browser(self):
+        account = self.account()
+        self.gpm.ready.side_effect = AppError("offline")
+        with self.assertRaises(AppError):
+            self.service.open(account)
+        self.gpm.close.assert_not_called()
+        self.assertEqual(self.store.leases(), [])
+
+    def test_delete_removes_gpm_before_account(self):
+        account = self.account()
+        self.gpm.delete.side_effect = lambda profile: self.assertIsNotNone(self.store.account(account["key"]))
+        self.service.delete(account)
+        self.gpm.delete.assert_called_once_with("p1")
+        self.assertIsNone(self.store.account(account["key"]))
+
+    def test_gpm_delete_failure_retains_account(self):
+        account = self.account()
+        self.gpm.delete.side_effect = AppError("cannot delete")
+        with self.assertRaises(AppError):
+            self.service.delete(account)
+        self.assertIsNotNone(self.store.account(account["key"]))
+
+    def test_change_proxy_never_sends_rotation_to_gpm(self):
+        account = self.account()
+        self.service.proxy(account, "proxy:8080:user:pass|https://rotate.example/token")
+        self.gpm.update.assert_called_once_with("p1", proxy="proxy:8080:user:pass")
+        self.assertTrue(self.store.account(account["key"])["proxy"].endswith("|https://rotate.example/token"))
+
+    def test_manual_external_close_releases_locks(self):
+        account = self.account()
+        self.gpm.start.return_value = "http://127.0.0.1:12345"
+        self.service.open(account)
+        self.assertTrue(self.store.externally_closed("p1", self.store.session("p1")))
+        self.assertIsNone(self.store.session("p1"))
+        self.assertEqual(self.store.leases(), [])
+
+    def test_monitor_cannot_release_active_worker_or_changed_session(self):
+        account = self.account()
+        job = self.store.new_job(account["key"], "upload")
+        self.store.job(job, "running")
+        self.store.acquire(resources_for(account), job)
+        self.store.save_session("p1", "http://127.0.0.1:12345")
+        self.assertFalse(self.store.externally_closed("p1", "http://127.0.0.1:12345"))
+        self.assertFalse(self.store.externally_closed("p1", "http://127.0.0.1:9999"))
+        self.assertTrue(self.store.leases())
+
+    def test_private_bootstrap_is_consumed_and_encrypted(self):
+        self.store.close()
+        root = Path(self.temp.name)
+        (root / "mail-bootstrap.enc").write_text(SecretBox(root).seal("test_private_key"), encoding="ascii")
+        self.store = Store(root / "test.db")
+        self.assertEqual(self.store.settings()["mail_api_key"], "test_private_key")
+        self.assertFalse((root / "mail-bootstrap.enc").exists())
+
+    def test_machine_bootstrap_can_be_imported_by_application(self):
+        self.store.close()
+        root = Path(self.temp.name)
+        (root / "mail-bootstrap-machine.enc").write_text(seal_machine("test_machine_key"), encoding="ascii")
+        self.store = Store(root / "test.db")
+        self.assertEqual(self.store.settings()["mail_api_key"], "test_machine_key")
+        self.assertFalse((root / "mail-bootstrap-machine.enc").exists())
+
+    def test_assigned_workflows_use_each_accounts_saved_choice(self):
+        self.store.import_accounts(self.credentials)
+        accounts = self.store.accounts()
+        for i, account in enumerate(accounts):
+            self.store.update(account["key"], profile_id=f"p{i}", workflow=("interact" if i == 0 else "upload"), proxy=f"host{i}:80:u:p")
+        calls = []
+        class TestEngine(Engine):
+            def _worker(inner, account, job, mode, slot):
+                calls.append((account["account_id"], mode))
+                inner.store.release(job)
+        engine = TestEngine(self.store, dict(DEFAULT_SETTINGS, threads=2), lambda *a: None, lambda: None)
+        engine.start(self.store.accounts(), "assigned")
+        engine.thread.join(5)
+        self.assertEqual(sorted(calls), [("one", "interact"), ("two", "upload")])
+
+
+class CoreTests(unittest.TestCase):
+    def test_only_installed_chrome_executables_are_selected(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / "GPMLogin.exe").touch()
+            for name in ("gpm_browser/chrome_111", "gpm_browser/chrome_139", "profiles/fake_999", "gpm_browser/firefox_888"):
+                directory = root / name
+                directory.mkdir(parents=True)
+                (directory / "chrome.exe").touch()
+            with patch("autotik.cores.running_roots", return_value=[]), patch("autotik.cores.file_version", side_effect=lambda p: p.parent.name.split("_")[-1] + ".0.0.0"):
+                versions = installed_versions(dict(DEFAULT_SETTINGS, gpm_path=str(root / "GPMLogin.exe")), "legacy")
+            self.assertEqual(versions, ["111.0.0.0", "139.0.0.0"])
+
+    def test_remote_gpm_never_uses_local_cores(self):
+        self.assertEqual(installed_versions(dict(DEFAULT_SETTINGS, gpm_url="http://gpm.remote:19995"), "legacy"), [])
+
+    def test_create_ignores_old_static_version_and_picks_installed_core(self):
+        from test_core import Session, Response
+        for mode in ("legacy", "global"):
+            http = Session([Response({"success": True, "data": {"id": "new"}})])
+            gpm = GPM(dict(DEFAULT_SETTINGS, gpm_mode=mode, browser_version="999.0.0.0"), http)
+            with patch("autotik.cores.installed_versions", return_value=["111.0.0.0", "139.0.0.0"]), patch("autotik.gpm.random.choice", return_value="139.0.0.0"):
+                gpm.create("name", "proxy:80:u:p|https://rotate.example/")
+            self.assertEqual(http.calls[0][2]["json"]["browser_version"], "139.0.0.0")
+            self.assertEqual(http.calls[0][2]["json"]["raw_proxy"], "proxy:80:u:p")
+
+    def test_cdp_timeout_is_not_treated_as_closed(self):
+        http = MagicMock()
+        http.get.side_effect = requests.Timeout()
+        self.assertEqual(GPM(DEFAULT_SETTINGS, http).cdp_state("http://127.0.0.1:12345"), "unknown")
+        http.get.side_effect = requests.ConnectionError(ConnectionRefusedError(10061, "refused"))
+        self.assertEqual(GPM(DEFAULT_SETTINGS, http).cdp_state("http://127.0.0.1:12345"), "closed")
+
+
+if __name__ == "__main__":
+    unittest.main()

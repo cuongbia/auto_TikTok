@@ -1,0 +1,90 @@
+import os
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch, MagicMock
+
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QPushButton, QMenu
+from autotik.store import Store
+from autotik.models import parse_account
+from autotik.ui import MainWindow
+from autotik.theme import load_fonts
+
+
+class AccountUITests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        load_fonts()
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.temp.name) / "ui.db")
+        self.store.save_settings({"auto_check_updates": False})
+        self.store.import_accounts([parse_account(f"id{i}|{i}@example.com|p") for i in range(3)])
+        for i, a in enumerate(self.store.accounts()):
+            self.store.update(a["key"], profile_id=f"p{i}")
+        self.window = MainWindow(self.store)
+        self.window.show()
+        self.app.processEvents()
+
+    def tearDown(self):
+        self.window.close()
+        self.app.processEvents()
+        self.store.close()
+        self.temp.cleanup()
+
+    def test_removed_navigation_and_toolbar_and_secret_fields(self):
+        self.assertEqual(self.window.stack.count(), 5)
+        self.assertNotIn("Profile và Proxy", [b.text() for b in self.window.nav])
+        texts = {b.text() for b in self.window.findChildren(QPushButton)}
+        for name in ("Tạo profile", "Gắn profile", "Đăng nhập tự động", "Đăng nhập thủ công", "Lấy thông tin", "Đóng profile đã chọn"):
+            self.assertNotIn(name, texts)
+        self.assertNotIn("mail_api_key", self.window.inputs)
+        self.assertNotIn("browser_version", self.window.inputs)
+
+    def menu(self, row):
+        index = self.window.model.index(row, 3)
+        position = self.window.table.visualRect(index).center()
+        class TestMenu(QMenu):
+            def exec(self, *args):
+                return None
+        with patch("autotik.ui.QMenu", TestMenu):
+            self.window.account_menu(position)
+        return self.window.last_context_menu
+
+    def test_right_click_unselected_row_does_not_use_other_checked_rows(self):
+        rows = self.store.accounts()
+        self.window.model.checked.add(rows[0]["key"])
+        self.window.open_accounts = MagicMock()
+        menu = self.menu(2)
+        next(a for a in menu.actions() if a.text() == "Mở profile").trigger()
+        self.assertEqual([a["key"] for a in self.window.open_accounts.call_args.args[0]], [rows[2]["key"]])
+
+    def test_right_click_checked_row_uses_checked_batch(self):
+        rows = self.store.accounts()
+        self.window.model.checked.update(a["key"] for a in rows[:2])
+        self.window.open_accounts = MagicMock()
+        menu = self.menu(0)
+        next(a for a in menu.actions() if a.text() == "Mở profile").trigger()
+        self.assertEqual({a["key"] for a in self.window.open_accounts.call_args.args[0]}, {a["key"] for a in rows[:2]})
+
+    def test_row_button_targets_only_its_own_account(self):
+        rows = self.store.accounts()
+        self.window.model.checked.add(rows[0]["key"])
+        self.window.toggle_profile = MagicMock()
+        index = self.window.model.index(1, 14)
+        QTest.mouseClick(self.window.table.viewport(), Qt.LeftButton, pos=self.window.table.visualRect(index).center())
+        self.window.toggle_profile.assert_called_once_with(rows[1]["key"])
+
+    def test_context_workflow_is_saved_for_only_target_rows(self):
+        rows = self.store.accounts()
+        self.window.set_workflow({rows[1]["key"]}, "upload")
+        self.assertEqual([a["workflow"] for a in self.store.accounts()], ["full", "upload", "full"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,6 +3,7 @@ from pathlib import Path
 import os
 import subprocess
 import time
+import random
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -195,15 +196,11 @@ class GPM:
     def create(self, name, proxy=""):
         if not name.strip():
             raise AppError("Tên profile không được trống.")
-        version = self.settings.get("browser_version", "").strip()
-        if not version:
-            for p in self.profiles():
-                browser = p.get("browser") or {}
-                version = p.get("browser_version") or browser.get("version") or ""
-                if version:
-                    break
-        if not version:
-            raise AppError("Nhập phiên bản Chrome core đã cài trong GPM ở Cài đặt trước khi tạo profile.")
+        from .cores import installed_versions
+        versions = installed_versions(self.settings, self.detect())
+        if not versions:
+            raise AppError("Chưa đọc được Chrome core đã cài. Chọn đúng đường dẫn GPM và tải ít nhất một Chrome core trong GPM.")
+        version = random.choice(versions)
         raw = parse_proxy(proxy, allow_empty=True).raw
         if self.detect() == "global":
             payload = dict(name=name, raw_proxy=raw, browser_type=1, browser_version=version,
@@ -223,3 +220,27 @@ class GPM:
     def delete(self, profile):
         self._call("GET", "profiles/delete/" + self._id(profile),
                    params={"mode": "hard" if self.detect() == "global" else 2})
+
+    def cdp_state(self, cdp):
+        try:
+            response = self.http.get(cdp.rstrip("/") + "/json/version", timeout=(0.8, 1.2), allow_redirects=False)
+            data = response.json()
+            return "open" if response.status_code == 200 and isinstance(data, dict) and data.get("webSocketDebuggerUrl") else "unknown"
+        except requests.ConnectionError as exc:
+            # Refused TCP connections prove closure; DNS errors/timeouts do not.
+            chain, seen = [exc], set()
+            while chain:
+                item = chain.pop()
+                if id(item) in seen:
+                    continue
+                seen.add(id(item))
+                if isinstance(item, ConnectionRefusedError) or getattr(item, "winerror", None) == 10061 or getattr(item, "errno", None) in (61, 111, 10061):
+                    return "closed"
+                if isinstance(item, BaseException):
+                    chain.extend(v for v in (item.__cause__, item.__context__, *item.args) if isinstance(v, BaseException))
+                    reason = getattr(item, "reason", None)
+                    if isinstance(reason, BaseException):
+                        chain.append(reason)
+            return "unknown"
+        except (requests.RequestException, ValueError):
+            return "unknown"

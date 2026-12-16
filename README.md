@@ -1,104 +1,84 @@
 # auto_TikTok
 
-Phiên bản 0.2.0 bổ sung kiểm tra GitHub Releases, cập nhật từ app và tiếp tục lượt chạy từ điểm đã lưu. Hướng dẫn: `docs/ONLINE_UPDATE.md`. Bản EXE cần giữ cả `auto_TikTok_updater.exe` và thư mục `_internal` cạnh app.
+Phiên bản 0.3.0: nhập tài khoản kèm tạo profile, nút Mở/Đóng từng dòng và menu chuột phải. Giao diện gồm Tài khoản, Quy trình, Nội dung đăng, Lịch sử và Cài đặt.
 
-Repository công khai: https://github.com/cuongbia/auto_TikTok
+Repository: https://github.com/cuongbia/auto_TikTok
 
-Tải bản Windows mới nhất: https://github.com/cuongbia/auto_TikTok/releases/latest
-
-Ứng dụng Windows riêng: Python 3.11+, PySide6, Playwright, SQLite. Mã nguồn được triển khai trong dự án NuoiNickTik; không chỉnh sửa app tham khảo.
+Bản Windows: https://github.com/cuongbia/auto_TikTok/releases/latest
 
 ## Mở app
 
-- Bản đóng gói: mở `dist/auto_TikTok/auto_TikTok.exe`. Giữ thư mục `_internal` cạnh EXE.
-- Mã nguồn: mở `Run.bat`, hoặc `python main.py` sau khi cài `python -m pip install -r requirements.txt`.
-- Đóng gói lại: `Build.bat` (cần PyInstaller).
+- Bản đóng gói: mở `dist/auto_TikTok/auto_TikTok.exe`. Giữ `_internal` và `auto_TikTok_updater.exe` cạnh EXE.
+- Mã nguồn: Python 3.11+, cài `python -m pip install -r requirements.txt`, rồi mở `Run.bat` hoặc `python main.py`.
+- Đóng gói: `Build.bat` với PyInstaller. Build trong vùng tạm rồi thay các file chương trình, giữ nguyên thư mục `data` của bản portable.
 
-App điều khiển Chrome của GPM qua CDP, không cần tải thêm Chromium của Playwright khi sử dụng bình thường.
+App kết nối Chrome GPM qua CDP, không cần tải Chromium của Playwright để sử dụng bình thường.
 
-## Thiết lập lần đầu
+## Thiết lập và nhập tài khoản
 
-1. Vào **Cài đặt**, chọn GPMLogin.exe/GPMLoginGlobal.exe, nhập Local API và API key 1Mail. Cổng GPM thường dùng: 19995; Global: 9495. Cấu hình theo cổng thực tế của máy.
-2. Chọn số luồng, bấm **Lưu cài đặt**, rồi **Kiểm tra kết nối GPM**.
-3. Vào **Tài khoản**, bấm **Nhập tài khoản**. Mỗi dòng một tài khoản:
+1. Vào **Cài đặt**, chọn GPMLogin.exe/GPMLoginGlobal.exe và Local API. Cổng thường dùng: 19995 với bản cũ, 9495 với Global; nhập theo máy thực tế.
+2. Chọn số luồng, lưu cài đặt và kiểm tra kết nối GPM.
+3. Vào **Tài khoản > Nhập tài khoản**, mỗi dòng một tài khoản:
 
    ```text
    id|mail|mk
    id|hotmail|mkhotmail|mk
    ```
 
-   `id` là mã quản lý. Trường email thứ hai được dùng để đăng nhập TikTok. Với định dạng 4 trường, `mkhotmail` dùng đọc mail; `mk` cuối cùng dùng đăng nhập TikTok.
+   Đăng nhập bằng email ở trường thứ hai. Định dạng bốn trường dùng `mkhotmail` đọc thư và `mk` cuối cùng đăng nhập TikTok.
 
-4. Tạo profile cho các tài khoản chưa có profile, hoặc đồng bộ GPM rồi chọn từng tài khoản để gắn profile có sẵn. Nếu GPM trống hoàn toàn, nhập phiên bản Chrome core đã cài trong Cài đặt.
-5. Vào **Profile và Proxy**, nhập proxy:
+4. Bấm **OK** để lưu và tạo profile GPM tương ứng. Nhập lại email đã có profile giữ liên kết hiện tại. Nếu tạo chưa rõ kết quả, kiểm tra GPM trước khi thử lại để tránh tạo trùng.
+5. Chrome core được chọn ngẫu nhiên từ các bản Chrome thực sự đã cài trong GPM, đọc từ phiên bản file trình duyệt. Cần chỉ đúng đường dẫn GPM trên máy chạy app. Không tìm thấy core thì app báo lỗi, không lấy phiên bản từ profile cũ.
 
-   ```text
-   IP:Port:tk:mk|https://nha-cung-cap/link-xoay
-   ```
+## Quản lý từ bảng Tài khoản
 
-   Chọn tài khoản trên bảng, bấm **Gán cho tài khoản đã chọn**. Có thể chọn một proxy cụ thể hoặc gán lần lượt toàn bộ kho. Với tài khoản đã có profile, app cập nhật và đọc lại proxy từ GPM trước khi lưu gán thành công.
-6. Cài thư mục ảnh/video, loại bài, caption, hashtag tại **Nội dung đăng**. **Thư mục riêng** trên trang Tài khoản ghi đè thư mục chung cho các tài khoản được chọn.
-7. Cấu hình video xem, thời gian xem, tỷ lệ tim và bình luận tại **Quy trình**. Mẫu bình luận để trống thì không gửi bình luận.
+Mỗi dòng có nút **Mở/Đóng** riêng. Khi đóng trình duyệt bằng tay, app kiểm tra lại kết nối và cập nhật trạng thái sau vài giây. Timeout mạng không được xem là đã đóng. Profile đang chạy tác vụ phải dừng tác vụ trước khi đóng.
 
-## Đăng nhập
+Chuột phải trên một dòng hoặc nhóm được chọn để:
 
-- **Tự động**: kiểm tra phiên có sẵn; nếu cần thì điền email và mật khẩu TikTok. Trước khi gửi form, lấy mốc thư hiện có; chỉ chấp nhận OTP từ thư TikTok mới. Không ghi OTP, mật khẩu hoặc API key vào nhật ký.
-- **Thủ công**: mở tab đăng nhập trong profile GPM rồi trả quyền điều khiển cho người dùng. Profile/proxy tiếp tục được giữ. Sau khi đăng nhập xong, chọn tài khoản và bấm **Đóng profile đã chọn** để giải phóng cho lượt tự động.
-- CAPTCHA/xác minh chưa xử lý được sẽ giữ profile mở và hiển thị lý do. Sau khi xử lý, đóng profile từ app rồi chạy lại.
+- Thêm/đổi proxy.
+- Xóa profile vĩnh viễn khỏi **cả GPM và app** sau khi xác nhận. Nếu GPM xóa thất bại, app giữ tài khoản.
+- Chọn quy trình: toàn bộ, tương tác hoặc đăng bài; chạy quy trình đã chọn.
+- Mở profile, lấy thông tin hoặc đăng nhập tự động.
 
-### API mail
+Chuột phải vào dòng đã đánh dấu áp dụng cho nhóm đánh dấu; nhấp vào dòng riêng chưa chọn chỉ áp dụng cho dòng đó. Nút Mở/Đóng luôn áp dụng cho chính dòng chứa nút.
 
-Webmail dùng `GET /api/messages/[email]/[apikey]`, khi cần dùng `GET /api/message/[message_id]/[apikey]`.
+Proxy nhập `IP:Port:tk:mk|https://nha-cung-cap/link-xoay`. GPM chỉ nhận `IP:Port:tk:mk`, link xoay lưu riêng trong app. Một dòng proxy áp dụng chung, nhiều dòng gán lần lượt cho nhóm; đóng profile trước khi đổi proxy.
 
-Hotmail dùng `POST /api/hotmail/[apikey]` với form `email`, `password`. Tài khoản Hotmail phải được admin nạp tại https://1mailapi.com/mail. Mốc thư Hotmail được nhận diện bằng thời gian, người gửi, chủ đề, preview và codes. App bỏ qua `code` tổng nếu không tìm thấy thư TikTok mới tương ứng. Các request mail được giãn tối thiểu 1,25 giây trong một tiến trình, không vượt 48 request/phút. Các app khác dùng chung API key vẫn có thể làm máy chủ trả 429; app báo rõ để chạy lại sau.
+## Quy trình và nội dung
 
-API TOTP trong tài liệu là loại mã riêng, không được dùng thay OTP email. Hai định dạng nhập hiện tại không chứa TOTP secret nên app chưa có chức năng nhập TOTP.
+- Cấu hình xem 5–10 video, thời gian xem, tỷ lệ tim và bình luận tại **Quy trình**. Bình luận để trống thì không gửi bình luận.
+- Cài thư mục ảnh/video, caption, hashtag tại **Nội dung đăng**. **Thư mục riêng** ghi đè thư mục chung cho tài khoản được chọn.
+- **Chạy đã chọn** dùng quy trình đã lưu của từng tài khoản. Cùng proxy `host:port` hoặc cùng link xoay chạy lần lượt; app tìm profile rảnh để lấp số luồng.
+- Trước tương tác/đăng bài: khóa profile và proxy, kiểm tra proxy GPM, xoay rồi chờ ngẫu nhiên 5–10 giây trước khi mở trình duyệt.
+- Chọn ngẫu nhiên nội dung trong thư mục trực tiếp. Băm SHA-256 tránh đăng lại nội dung trên cùng tài khoản. Caption hỗ trợ `{id}`, `{username}`, `{filename}`; hashtag nối cuối và bỏ trùng.
+- Lưu trạng thái trước khi bấm Đăng. Kết quả chưa rõ thì không tự đăng lại; kiểm tra thực tế rồi xử lý tại **Lịch sử**.
+- Đăng ảnh cần ô tải ảnh trên TikTok; app không tự đổi ảnh thành video.
+- CAPTCHA/xác minh giữ profile mở: xử lý trên trình duyệt rồi đóng bằng nút của dòng trước khi chạy tiếp.
 
-## Chạy nhiều profile và xoay proxy
+## API mail và dữ liệu riêng
 
-- Số luồng là số profile được phép điều khiển đồng thời.
-- Profile cùng `host:port` chạy lần lượt kể cả khi tài khoản/mật khẩu proxy khác nhau.
-- Các proxy có cùng link xoay cũng dùng chung khóa để tránh xoay ảnh hưởng lẫn nhau.
-- App quét hàng chờ để tìm profile rảnh thay vì để một profile bị khóa chặn tất cả profile phía sau.
-- Trước mỗi lượt **Đăng bài**, **Tương tác**, **Toàn bộ quy trình**: khóa profile/proxy, xác nhận proxy GPM khớp app, gửi một yêu cầu xoay, đợi ngẫu nhiên 5–10 giây, mở profile rồi chạy.
-- Link xoay không được gửi vào `raw_proxy` của GPM. App chỉ gửi `IP:Port:tk:mk`.
-- Đăng nhập riêng và lấy thông tin riêng không bắt buộc xoay proxy.
-- Khi tạm dừng, profile/proxy đang dùng vẫn được giữ; yêu cầu mạng đã gửi không thể bị thu hồi.
-- Nếu không xác nhận được đóng profile hoặc app bị tắt đột ngột, khóa được lưu lại. Đóng profile từ app để giải phóng.
-- Không mở/điều khiển cùng profile từ một công cụ khác trong khi auto_TikTok đang chạy. Bộ khóa chỉ điều phối các lượt của app này, không xác minh đầy đủ mọi trình duyệt do công cụ khác đã mở.
+API key 1Mail/Hotmail không hiển thị trong Cài đặt. Máy đang dùng được cấp key qua file riêng mã hóa rồi nhập vào kho bí mật của app. Key không có trong mã nguồn hay bản phát hành công khai. Máy mới cần cấp key riêng một lần qua `tools/provision_mail.py`, nhập ẩn bằng bàn phím:
 
-## Đăng bài và lịch sử
+```powershell
+python tools/provision_mail.py --data-dir dist/auto_TikTok/data
+```
 
-- Mỗi lượt chọn một video hoặc số ảnh đã cấu hình, ngẫu nhiên trong thư mục trực tiếp (không quét thư mục con).
-- Băm SHA-256 theo nội dung file giúp nhận ra video bị đổi tên. Không đăng lại cùng file trên cùng tài khoản. Cho phép/tắt dùng chung file giữa các tài khoản.
-- Caption thủ công không qua AI; mẫu caption chọn ngẫu nhiên theo dòng. Biến: `{id}`, `{username}`, `{filename}`. Hashtag được nối cuối, bỏ trùng.
-- Trước khi bấm Đăng, app lưu trạng thái `submitted`. Mất mạng sau bước này không tự đăng lại. Khi thấy thông báo thành công rõ ràng, chuyển sang `confirmed`.
-- Nếu kết quả chưa rõ, kiểm tra TikTok thực tế rồi vào **Lịch sử > Xử lý bài chưa rõ kết quả**. Chọn tài khoản trước; xác nhận bài đã đăng hoặc cho phép chọn file lại nếu chắc chắn chưa đăng.
-- Đăng ảnh yêu cầu giao diện có ô tải ảnh. Nếu profile chỉ có ô tải video, app báo cần kiểm tra hỗ trợ; không tự đổi ảnh thành video.
+Webmail dùng `/api/messages` và `/api/message`; Hotmail dùng `POST /api/hotmail/[apikey]` với email, mật khẩu đọc thư. Hotmail phải được admin nạp tại https://1mailapi.com/mail. Chỉ nhận OTP từ thư TikTok mới; không ghi OTP/mật khẩu/key vào nhật ký. Request mail cách nhau tối thiểu 1,25 giây trong một tiến trình. API TOTP là loại mã riêng; app chưa có trường nhập TOTP secret.
 
-## Dữ liệu và xuất tài khoản
+Dữ liệu ở `data` cạnh mã nguồn hoặc EXE, có thể đổi bằng `--data-dir`. Mật khẩu, proxy và key mã hóa bằng Fernet; khóa bọc DPAPI khi hỗ trợ hoặc hạn chế quyền Windows. Sao lưu cả cơ sở dữ liệu và `vault.key`, giữ nguyên khi nâng cấp.
 
-Mặc định dữ liệu nằm tại `data` cạnh mã nguồn hoặc EXE. Có thể chọn thư mục khác bằng `--data-dir`. Khi nâng cấp, giữ nguyên thư mục này. Dữ liệu mẫu của kiểm tra nằm riêng trong `scratch`, không được nhập vào dữ liệu dùng thật.
+**Xuất dữ liệu** hỗ trợ trường và dấu phân cách tùy chọn: `tk|mk`, `tk|mk|mail`, `tk|mk|id|follower|following|tim`. `tk` là ID quản lý; `id` là username TikTok; `uid` là ID số.
 
-Mật khẩu, API key và toàn bộ chuỗi proxy được mã hóa bằng Fernet; khóa gốc được bọc DPAPI khi hệ thống hỗ trợ. Nếu môi trường Windows không có hồ sơ DPAPI, khóa được bảo vệ bằng quyền đọc/ghi chỉ dành cho tài khoản Windows hiện tại và SYSTEM. Cần sao lưu cả cơ sở dữ liệu và `vault.key`; với DPAPI, giải mã vẫn gắn với môi trường Windows ban đầu.
+## Cập nhật và kiểm tra
 
-**Xuất dữ liệu** hỗ trợ thứ tự trường và ký tự phân cách tùy chọn, có xem trước. Ví dụ `tk|mk`, `tk|mk|mail`, `tk|mk|id|follower|following|tim`. `tk` là ID quản lý được nhập ban đầu; `id` là username TikTok đã thu thập; `uid` là ID số. File CSV dùng nguyên ký tự phân cách anh nhập, không tự đổi sang dấu phẩy.
-
-## Trạng thái kiểm chứng
-
-Đã qua 49 kiểm tra logic/trình duyệt, kiểm tra mở/sử dụng sáu màn hình Qt ở hai chủ đề và tỷ lệ hiển thị 125%, cùng kiểm tra khởi động bản EXE. Đã kết nối GPM v3 thực tế tại máy, đọc 213 profile và đọc chi tiết proxy mẫu; nút đồng bộ trong UI cũng đọc đủ 213 profile. Không tạo/sửa/xóa profile thật trong quá trình kiểm chứng.
-
-Đây chưa phải kiểm chứng đăng nhập, tương tác hay đăng bài thành công trên tài khoản TikTok thật. GPM Global v1 mới được kiểm tra bằng dữ liệu mô phỏng; các thao tác ghi GPM và khả năng đăng ảnh vẫn cần kiểm chứng trên môi trường sử dụng.
-
-Giao diện áp dụng nguyên tắc hệ thống token, trạng thái thao tác và khả năng đọc từ https://github.com/plugin87/ux-ui-agent-skills. Đã đọc hướng dẫn Codex trong AGENTS.md của bộ này. Chưa cài được toàn bộ kit do truy cập mạng của môi trường bị hạn chế; không tuyên bố đã chạy các web gate hoặc đạt WCAG. Bản Qt có kiểm tra riêng và ảnh chụp từng màn hình.
-
-Chạy kiểm tra:
+Kiểm tra phiên bản tại **Cài đặt** hoặc tự động khi mở app. Cập nhật EXE từ GitHub Releases có xác minh SHA-256, lưu tiến độ và tiếp tục sau khởi động lại. Giữ dữ liệu riêng. Xem `docs/ONLINE_UPDATE.md`.
 
 ```powershell
 python -m unittest discover -s tests -v
 $env:QT_QPA_PLATFORM='offscreen'
 python tools/verify_ui.py
-python main.py --smoke-test --data-dir scratch/smoke
+python tools/verify_exe.py
 ```
 
-Các kiểm tra trình duyệt dùng Chrome tại đường dẫn Windows thông dụng và chặn toàn bộ request bằng HTML mô phỏng, không tác động tài khoản thật.
+Kiểm tra trình duyệt dùng nội dung mô phỏng. GPM cũ đã được đọc danh sách profile và core thực tế. Thao tác tạo/xóa/sửa profile kiểm tra bằng mô phỏng, không thay đổi profile thật để thử nghiệm. GPM Global và đăng nhập/tương tác/đăng bài TikTok thật vẫn cần kiểm chứng trên tài khoản sử dụng.
