@@ -41,5 +41,32 @@
     "accounts": 0,
     "visible": true,
     "live_actions": 0
+  },
+  "installer_integration": [
+    {
+      "scenario": "install",
+      "state": "installed",
+      "resume": true,
+      "preserved_data": true,
+      "live_actions": 0
+    },
+    {
+      "scenario": "rollback",
+      "state": "rolled_back",
+      "resume": true,
+      "preserved_data": true,
+      "live_actions": 0
+    }
+  ],
+  "github_release_status": "published",
+  "github_release_url": "https://github.com/cuongbia/auto_TikTok/releases/tag/v0.3.1",
+  "github_release_source_commit": "a9b1033f0d1015930d853674d3b9cd3ea732d260",
+  "github_workflow_run_id": 49750921573,
+  "public_online_check": {
+    "version": "0.3.1",
+    "url": "https://github.com/cuongbia/auto_TikTok/releases/tag/v0.3.1",
+    "bytes": 114271308,
+    "sha256": "fa2d18ecfd5f929157d95bf6c0b52a362d29986468af213b9c8e55cfcc5e3fd5",
+    "up_to_date": true
   }
 }

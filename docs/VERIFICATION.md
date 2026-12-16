@@ -14,5 +14,7 @@ Ngày báo cáo: 16/12/2026.
 | GPM báo thành công nhưng chưa xóa | App giữ tài khoản để xử lý tiếp; kiểm tra mô phỏng |
 | Nhiều bản GPM cùng chạy | Chặn thao tác với server chưa xác định, không tự mở thêm phiên thứ ba |
 | GPM Global và đăng bài TikTok thật | Chưa kiểm chứng thực tế |
+| EXE 0.3.1, cập nhật và khôi phục bản cũ | Qua, giữ dữ liệu và yêu cầu tiếp tục |
+| Phát hành GitHub v0.3.1 | Thành công, workflow 49750921573; client nhận bản mới từ 0.3.0 |
 
 Chi tiết phiên bản và kết quả phát hành nằm trong release_manifest.json. Không dùng tài khoản hoặc profile người dùng để thực hiện thao tác xóa thử nghiệm. Không chỉnh sửa file chương trình GPM.
