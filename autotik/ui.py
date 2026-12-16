@@ -419,7 +419,32 @@ class MainWindow(QMainWindow):
                                    button("Gán cho tài khoản đã chọn", self.assign_proxies)))
         form.addRow(actions)
         layout.addWidget(group)
-        layout.addWidget(label("Định dạng…507 tokens truncated…= self.form_group("GPM và chạy đồng thời")
+        layout.addWidget(label("Định dạng: IP:Port:tk:mk|link xoay. GPM chỉ nhận phần trước dấu |. Chọn tài khoản ở trang Tài khoản trước khi gán.", "subtitle"))
+
+    def history_page(self, layout):
+        layout.addWidget(label("Lịch sử tác vụ và file đã giữ chỗ/gửi đăng. Kết quả chưa rõ được giữ lại để tránh đăng trùng.", "subtitle"))
+        layout.addLayout(self.row(button("Làm mới lịch sử", self.refresh_history),
+                                  button("Xử lý bài chưa rõ kết quả", self.resolve_media)))
+        self.history = QPlainTextEdit()
+        self.history.setReadOnly(True)
+        layout.addWidget(self.history, 1)
+
+    def settings_page(self, layout):
+        group, form = self.form_group("Cập nhật online")
+        self.version_label = label("Phiên bản hiện tại: " + __version__)
+        self.update_status = label("Chưa kiểm tra phiên bản mới", "subtitle")
+        form.addRow(self.version_label)
+        form.addRow("Repository GitHub", self.input("github_repo"))
+        form.addRow("GitHub token (chỉ dùng cho repo riêng tư)", self.input("github_token", "password"))
+        form.addRow("Tự kiểm tra khi mở app và mỗi 6 giờ", self.input("auto_check_updates", "check"))
+        form.addRow(self.update_status)
+        controls = QWidget()
+        self.update_button = button("Cập nhật và tiếp tục", self.install_update, "primary")
+        self.update_button.setEnabled(False)
+        controls.setLayout(self.row(button("Kiểm tra phiên bản", self.check_updates), self.update_button))
+        form.addRow(controls)
+        layout.addWidget(group)
+        group, form = self.form_group("GPM và chạy đồng thời")
         form.addRow("Số luồng", self.input("threads", "spin", minimum=1, maximum=50))
         form.addRow("Đường dẫn GPM", self.browse_field("gpm_path", True))
         form.addRow("Local API", self.input("gpm_url"))
