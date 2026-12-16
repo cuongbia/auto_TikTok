@@ -28,7 +28,7 @@ def rate_limit(control=None):
 class WebMail:
     def __init__(self, email, api_key, http=None):
         if not api_key.strip():
-            raise NeedsManual("Chưa nhập API key 1Mail trong Cài đặt.")
+            raise NeedsManual("Chưa có API key mail riêng được cấu hình cho máy này.")
         self.email, self.key = email, api_key
         self.http = http or requests.Session()
 

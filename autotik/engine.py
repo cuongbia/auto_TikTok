@@ -5,10 +5,12 @@ import time
 import uuid
 
 import requests
-from playwright.sync_api import sync_playwright, Error as BrowserError
+from playwright.sync_api import sync_playwright
 
 from .gpm import GPM
 from .media import reserve_media
+from .media import queue_posted_video_cleanup, cleanup_posted_videos
+from .browser import connect_ready, existing_page
 from .models import AppError, Cancelled, NeedsManual, UpdateCheckpoint, parse_proxy
 from . import tiktok
 
@@ -18,17 +20,29 @@ class Control:
         self.stopped = threading.Event()
         self.paused = threading.Event()
         self.update_requested = threading.Event()
+        self.local = threading.local()
+
+    def bind_account(self, cancellation):
+        self.local.cancellation = cancellation
+
+    def account_cancelled(self):
+        event = getattr(self.local, "cancellation", None)
+        return event is not None and event.is_set()
 
     def boundary(self):
+        if self.account_cancelled():
+            raise Cancelled("Tài khoản đã được yêu cầu xóa")
         if self.update_requested.is_set():
             raise UpdateCheckpoint("Đã lưu tiến độ để cập nhật")
         self.check()
 
     def check(self):
+        if self.account_cancelled():
+            raise Cancelled("Tài khoản đã được yêu cầu xóa")
         if self.stopped.is_set():
             raise Cancelled("Đã dừng theo yêu cầu")
         while self.paused.is_set():
-            if self.stopped.wait(0.2):
+            if self.stopped.wait(0.2) or self.account_cancelled():
                 raise Cancelled("Đã dừng theo yêu cầu")
 
     def wait(self, seconds):
@@ -83,6 +97,21 @@ class Engine:
         self.thread = None
         self.run_id = ""
         self.update_was_paused = False
+        self.account_guard = threading.RLock()
+        self.account_cancellations = {}
+        self.active_account_keys = set()
+
+    def account_cancellation(self, key):
+        with self.account_guard:
+            return self.account_cancellations.setdefault(key, threading.Event())
+
+    def cancel_accounts(self, keys):
+        for key in keys:
+            self.account_cancellation(key).set()
+
+    def active_accounts(self):
+        with self.account_guard:
+            return set(self.active_account_keys)
 
     def prepare_update(self):
         self.update_was_paused = self.control.paused.is_set()
@@ -127,6 +156,7 @@ class Engine:
         pending = list(resume_entries or [])
         try:
             self.store.run_state(self.run_id, "active", self.control.paused.is_set())
+            cleanup_posted_videos(self.store)
             for account in accounts:
                 job_mode = account.get("workflow", "full") if mode == "assigned" else mode
                 account = dict(account, _job_mode=job_mode)
@@ -148,9 +178,13 @@ class Engine:
                         pending.clear()
                     if not self.control.paused.is_set() and not self.control.stopped.is_set() and not self.control.update_requested.is_set():
                         for account, job in list(pending):
+                            if self.account_cancellation(account["key"]).is_set():
+                                self.store.job(job, "cancelled", "Người dùng đã xóa tài khoản")
+                                pending.remove((account, job))
+                                continue
                             if not slots:
                                 break
-                            if self.store.acquire(resources_for(account), job):
+                            if self.store.acquire(resources_for(account), job) or self.store.adopt_manual(resources_for(account), job, account["key"]):
                                 slot = slots.pop(0)
                                 pending.remove((account, job))
                                 active[pool.submit(self._worker, account, job, account.get("_job_mode", mode), slot)] = slot
@@ -179,6 +213,17 @@ class Engine:
 
     def _worker(self, account, job, mode, slot):
         key = account["key"]
+        with self.account_guard:
+            self.active_account_keys.add(key)
+        self.control.bind_account(self.account_cancellation(key))
+        try:
+            return self._worker_run(account, job, mode, slot)
+        finally:
+            with self.account_guard:
+                self.active_account_keys.discard(key)
+
+    def _worker_run(self, account, job, mode, slot):
+        key = account["key"]
         gpm = GPM(self.settings)
         opened = False
         attempted_open = False
@@ -202,6 +247,16 @@ class Engine:
             if spec.raw:
                 gpm.verify_proxy(account["profile_id"], spec.raw)
             has_actions = (mode in ("interact", "full") and "interact" not in done) or (mode in ("upload", "full") and "upload" not in done)
+            previous_cdp = self.store.session(account["profile_id"])
+            if previous_cdp and gpm.cdp_state(previous_cdp) == "closed":
+                self.store.remove_session(account["profile_id"])
+                previous_cdp = None
+            if previous_cdp and has_actions:
+                report("Đóng phiên do app đang giữ trước khi xoay proxy")
+                attempted_open, opened = True, True
+                gpm.close(account["profile_id"], cdp=previous_cdp)
+                self.store.remove_session(account["profile_id"])
+                previous_cdp, attempted_open, opened = None, False, False
             if has_actions:
                 report("Đang xoay proxy")
                 rotate_proxy(spec)
@@ -211,23 +266,12 @@ class Engine:
             self.control.boundary()
             report("Đang mở profile GPM")
             attempted_open = True
-            cdp = gpm.start(account["profile_id"], slot)
+            cdp = previous_cdp or gpm.start(account["profile_id"], slot)
             opened = True
             self.store.save_session(account["profile_id"], cdp)
             with sync_playwright() as playwright:
-                browser = None
-                for attempt in range(12):
-                    self.control.check()
-                    try:
-                        browser = playwright.chromium.connect_over_cdp(cdp, timeout=5000)
-                        break
-                    except BrowserError:
-                        self.control.wait(1)
-                if browser is None:
-                    raise AppError("Không kết nối được CDP của profile đã mở.")
-                context = browser.contexts[0] if browser.contexts else browser.new_context()
-                # Leave user tabs untouched. Control a dedicated task tab only.
-                page = context.new_page()
+                browser = connect_ready(playwright.chromium, cdp, self.control, report)
+                context, page = existing_page(browser)
                 page.set_default_timeout(15000)
                 if mode == "manual":
                     page.goto(tiktok.LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
@@ -236,7 +280,10 @@ class Engine:
                     self.store.job(job, "manual", "Đóng profile từ app sau khi đăng nhập xong")
                     return
                 if mode in ("login", "full") and "login" not in done:
-                    tiktok.login(page, account, self.settings, self.control, report)
+                    identity = tiktok.login(page, account, self.settings, self.control, report)
+                    if isinstance(identity, dict) and identity.get("username"):
+                        info = dict(account.get("info", {}), **identity)
+                        self.store.update(key, info=info)
                     completed("login")
                 else:
                     tiktok.require_login(page, self.control)
@@ -270,6 +317,16 @@ class Engine:
                         tiktok.upload(page, files, caption, self.settings["media_kind"], self.control, report, on_submit)
                         self.store.media_state(job, "confirmed")
                         completed("upload")
+                if mode in ("upload", "full") and "upload" in done:
+                    # Older run snapshots never opted into deleting source files.
+                    if self.settings.get("delete_video_after_post", False) and self.settings["media_kind"] == "video":
+                        queue_posted_video_cleanup(self.store, job)
+                    if "post_settle" not in done:
+                        tiktok.finish_upload(page, self.control, report,
+                                             progress.setdefault("post_settle", {}),
+                                             lambda: self.store.checkpoint(job, progress))
+                        completed("post_settle")
+                    cleanup_posted_videos(self.store, report)
                 self.control.boundary()
                 try:
                     info = tiktok.account_info(page, self.control)
@@ -279,7 +336,6 @@ class Engine:
                     if mode == "info":
                         raise
                     report("Tác vụ xong; " + str(exc))
-                page.close()
             report("Hoàn tất")
             self.store.job(job, "completed")
         except UpdateCheckpoint as exc:
@@ -293,8 +349,9 @@ class Engine:
             report(message)
             self.store.job(job, "needs_manual", message)
         except Cancelled as exc:
-            report("Đã dừng; cần kiểm tra bài vừa gửi" if submitted else str(exc))
-            self.store.job(job, "uncertain" if submitted else "cancelled", str(exc))
+            confirmed = "upload" in done
+            report("Đã dừng sau khi bài đăng được xác nhận" if confirmed else "Đã dừng; cần kiểm tra bài vừa gửi" if submitted else str(exc))
+            self.store.job(job, "uncertain" if submitted and not confirmed else "cancelled", str(exc))
         except Exception as exc:
             message = str(exc) if isinstance(exc, AppError) else "Lỗi trình duyệt/hệ thống. Kiểm tra profile và kết quả trước khi chạy lại."
             report(message)
@@ -313,3 +370,7 @@ class Engine:
                         self.store.job(job, "needs_manual", "Chưa xác nhận đóng profile trước cập nhật")
             if not keep_open:
                 self.store.release(job)
+            try:
+                cleanup_posted_videos(self.store, report)
+            except Exception:
+                self.store.event(key, "Chưa dọn được video đã đăng; giữ yêu cầu để kiểm tra lại")

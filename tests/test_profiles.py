@@ -44,6 +44,21 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual([r[1] for r in outcomes], ["created", "created"])
         self.assertEqual([c.args[0] for c in self.gpm.create.call_args_list], ["one", "two"])
 
+    def test_delete_during_creation_waits_then_removes_created_profile(self):
+        def create(name, proxy, note, core_version=None):
+            account = self.store.accounts()[0]
+            self.store.request_profile_delete(account, DEFAULT_SETTINGS)
+            self.assertEqual(self.service.process_deletions(), {"done": 0, "pending": 1})
+            self.gpm.profiles.return_value = [{"id": "inflight", "name": name}]
+            return {"id": "inflight"}
+        self.gpm.create.side_effect = create
+        self.assertEqual(self.service.import_and_create(self.credentials[:1]), [])
+        self.gpm.delete.side_effect = lambda pid: setattr(self.gpm.profiles, "return_value", [])
+        self.assertEqual(self.service.process_deletions(), {"done": 1, "pending": 0})
+        self.gpm.delete.assert_called_once_with("inflight")
+        self.assertEqual(self.store.accounts(), [])
+        self.assertEqual(self.store.creating_profiles, set())
+
     def test_reimport_keeps_existing_profile_and_rotation(self):
         account = self.account()
         self.store.update(account["key"], proxy="proxy:80:u:p|https://rotate.example/key")
@@ -75,19 +90,22 @@ class ProfileTests(unittest.TestCase):
         self.gpm.close.assert_not_called()
         self.assertEqual(self.store.leases(), [])
 
-    def test_delete_removes_gpm_before_account(self):
+    def test_delete_removes_account_immediately_and_finishes_gpm_request(self):
         account = self.account()
-        self.gpm.delete.side_effect = lambda profile: self.assertIsNotNone(self.store.account(account["key"]))
-        self.service.delete(account)
+        self.gpm.profiles.side_effect = [[{"id": "p1", "name": "one"}], []]
+        self.gpm.delete.side_effect = lambda profile: self.assertIsNone(self.store.account(account["key"]))
+        result = self.service.delete(account)
         self.gpm.delete.assert_called_once_with("p1")
         self.assertIsNone(self.store.account(account["key"]))
+        self.assertEqual(result, {"done": 1, "pending": 0})
 
-    def test_gpm_delete_failure_retains_account(self):
+    def test_gpm_delete_failure_keeps_background_request_not_account_row(self):
         account = self.account()
+        self.gpm.profiles.return_value = [{"id": "p1", "name": "one"}]
         self.gpm.delete.side_effect = AppError("cannot delete")
-        with self.assertRaises(AppError):
-            self.service.delete(account)
-        self.assertIsNotNone(self.store.account(account["key"]))
+        self.assertEqual(self.service.delete(account)["pending"], 1)
+        self.assertIsNone(self.store.account(account["key"]))
+        self.assertEqual(self.store.db.execute("SELECT state FROM profile_deletions").fetchone()[0], "pending")
 
     def test_change_proxy_never_sends_rotation_to_gpm(self):
         account = self.account()
@@ -141,15 +159,15 @@ class ProfileTests(unittest.TestCase):
             self.service.import_and_create(self.credentials[:1])
         self.assertEqual(self.store.accounts()[0]["profile_id"], "")
 
-    def test_successful_delete_response_but_profile_remains_keeps_account(self):
+    def test_successful_delete_response_but_profile_remains_is_queued(self):
         account = self.account()
         self.gpm.profiles.return_value = [{"id": "p1", "name": "one"}]
-        with self.assertRaises(AppError):
-            self.service.delete(account)
-        self.assertIsNotNone(self.store.account(account["key"]))
+        self.assertEqual(self.service.delete(account)["pending"], 1)
+        self.assertIsNone(self.store.account(account["key"]))
 
     def test_already_closed_unowned_profile_can_be_deleted(self):
         account = self.account()
+        self.gpm.profiles.side_effect = [[{"id": "p1", "name": "one"}], []]
         self.gpm.close.side_effect = AppError("not running")
         self.service.delete(account)
         self.gpm.delete.assert_called_once_with("p1")
@@ -157,11 +175,51 @@ class ProfileTests(unittest.TestCase):
 
     def test_failed_close_of_owned_profile_never_deletes(self):
         account = self.account()
+        self.gpm.profiles.return_value = [{"id": "p1", "name": "one"}]
         self.store.save_session("p1", "http://localhost:1234")
         self.gpm.close.side_effect = AppError("still running")
-        with self.assertRaises(AppError):
-            self.service.delete(account)
+        self.assertEqual(self.service.delete(account)["pending"], 1)
+        self.assertIsNone(self.store.account(account["key"]))
         self.gpm.delete.assert_not_called()
+
+    def test_unlinked_uncertain_row_can_be_deleted_without_recovery(self):
+        self.store.import_accounts(self.credentials[:1])
+        account = self.store.accounts()[0]
+        self.store.begin_creation(account["key"], "old-attempt", DEFAULT_SETTINGS["gpm_url"], [])
+        result = self.service.delete(account)
+        self.assertEqual(result["done"], 1)
+        self.assertIsNone(self.store.account(account["key"]))
+        self.assertIsNone(self.store.creation_attempt(account["key"]))
+
+    def test_unlinked_row_deletes_all_unclaimed_same_name_profiles(self):
+        self.store.import_accounts(self.credentials[:1]); account = self.store.accounts()[0]
+        self.gpm.profiles.side_effect = [[{"id": "x", "name": "one"}, {"id": "y", "name": "one"}], [{"id": "y", "name": "one"}], []]
+        self.assertEqual(self.service.delete(account)["done"], 1)
+        self.assertEqual([c.args[0] for c in self.gpm.delete.call_args_list], ["x", "y"])
+        self.assertIsNone(self.store.account(account["key"]))
+
+    def test_offline_delete_survives_restart_and_finishes_when_gpm_returns(self):
+        account = self.account()
+        self.gpm.detect.side_effect = AppError("offline")
+        self.assertEqual(self.service.delete(account)["pending"], 1)
+        self.assertIsNone(self.store.account(account["key"]))
+        self.store.close(); self.store = Store(Path(self.temp.name)/"test.db")
+        self.service = Profiles(self.store, DEFAULT_SETTINGS, self.gpm)
+        self.gpm.detect.side_effect = None
+        self.gpm.profiles.side_effect = [[{"id": "p1", "name": "one"}], []]
+        with patch("autotik.store.time.time", return_value=10**12):
+            result = self.service.process_deletions()
+        self.assertEqual(result["done"], 1)
+        self.gpm.delete.assert_called_once_with("p1")
+
+    def test_unlinked_delete_does_not_delete_a_profile_bound_to_another_account(self):
+        self.store.import_accounts(self.credentials)
+        accounts = self.store.accounts()
+        self.store.update(accounts[1]["key"], profile_id="other-profile")
+        self.gpm.profiles.return_value = [{"id": "other-profile", "name": "one"}]
+        self.assertEqual(self.service.delete(accounts[0])["done"], 1)
+        self.gpm.delete.assert_not_called()
+        self.assertIsNotNone(self.store.account(accounts[1]["key"]))
 
     def test_explicit_retry_checks_gpm_then_replaces_old_attempt(self):
         self.store.import_accounts(self.credentials[:1])

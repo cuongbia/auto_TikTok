@@ -1,6 +1,6 @@
 # auto_TikTok
 
-Phiên bản 0.3.2: chọn Chrome core tương thích danh mục Local API, ánh xạ đúng mã core 129 của GPM cũ và đối chiếu/thử lại những dòng bị kẹt từ lần tạo lỗi. Giao diện gồm Tài khoản, Quy trình, Nội dung đăng, Lịch sử và Cài đặt.
+Phiên bản 0.4.0: chuyển luồng đăng nhập/đăng video theo app tham khảo, giữ nguyên caption, xóa video sau khi xác nhận đăng thành công. Xóa tài khoản chỉ hỏi Có/Không, không yêu cầu khôi phục liên kết. Giao diện gồm Tài khoản, Quy trình, Nội dung đăng, Lịch sử và Cài đặt.
 
 Repository: https://github.com/cuongbia/auto_TikTok
 
@@ -37,7 +37,7 @@ Mỗi dòng có nút **Mở/Đóng** riêng. Khi đóng trình duyệt bằng ta
 Chuột phải trên một dòng hoặc nhóm được chọn để:
 
 - Thêm/đổi proxy.
-- Xóa profile vĩnh viễn khỏi **cả GPM và app** sau khi xác nhận. Nếu GPM xóa thất bại, app giữ tài khoản.
+- Xóa tài khoản và profile sau một xác nhận Có/Không. Dòng biến mất ngay, kể cả “Cần khôi phục”. App tự dọn profile tương ứng trên GPM; khi GPM chưa sẵn sàng, yêu cầu được lưu và tự tiếp tục ở nền sau khi kết nối lại hoặc mở app lại. Không yêu cầu khôi phục liên kết trước khi xóa.
 - Chọn quy trình: toàn bộ, tương tác hoặc đăng bài; chạy quy trình đã chọn.
 - Mở profile, lấy thông tin hoặc đăng nhập tự động.
 
@@ -47,7 +47,7 @@ Chuột phải trên một dòng hoặc nhóm được chọn để:
 - Nếu GPM chưa có profile tương ứng, chọn **Tạo profile còn thiếu**; không cần nhập lại mật khẩu. App giữ các profile đã gắn.
 - Với dòng có lần tạo chưa rõ kết quả, thao tác trên sẽ hỏi xác nhận đối chiếu/thử lại. App đọc danh sách GPM trước: gắn lại nếu tìm được đúng profile, chặn nếu còn kết quả trùng tên chưa rõ, chỉ tạo lại khi không tìm thấy profile tương ứng. Lần tạo mới lưu cả Chrome core đã gửi để chẩn đoán khi lỗi.
 - Khi tạo mới, app lưu dấu lần tạo và danh sách ID trước khi gửi request. Nếu GPM báo lỗi sau khi tạo, app đọc lại để tìm ID mới khớp tên, duy nhất và chưa gắn tài khoản khác. Note của GPM được dùng nếu phiên bản hỗ trợ. Không tự gửi lại POST khi chưa rõ kết quả.
-- Khi xóa, app chỉ bỏ tài khoản sau khi xác nhận ID không còn trong danh sách GPM. Profile đã đóng vẫn xóa được; lỗi đóng profile đang do app giữ sẽ chặn xóa để tránh bỏ sót phiên chạy.
+- Khi xóa, tác vụ của tài khoản được dừng riêng. App dùng ID đã lưu hoặc tìm các profile trùng tên tương ứng chưa gắn tài khoản khác, đóng rồi xóa khỏi GPM và kiểm tra lại. Lỗi GPM được xử lý bằng hàng đợi nền, không giữ lại dòng tài khoản hay hiện yêu cầu khôi phục. Khôi phục liên kết chỉ dùng khi muốn tiếp tục sử dụng profile cũ.
 - Khi có nhiều phiên GPM từ các thư mục khác nhau và chưa xác định được đúng server, app chặn thay đổi profile và yêu cầu kiểm tra lại. Đường dẫn cài GPM không tự đổi server của cổng Local API.
 
 Chuột phải vào dòng đã đánh dấu áp dụng cho nhóm đánh dấu; nhấp vào dòng riêng chưa chọn chỉ áp dụng cho dòng đó. Nút Mở/Đóng luôn áp dụng cho chính dòng chứa nút.
@@ -64,6 +64,14 @@ Proxy nhập `IP:Port:tk:mk|https://nha-cung-cap/link-xoay`. GPM chỉ nhận `I
 - Lưu trạng thái trước khi bấm Đăng. Kết quả chưa rõ thì không tự đăng lại; kiểm tra thực tế rồi xử lý tại **Lịch sử**.
 - Đăng ảnh cần ô tải ảnh trên TikTok; app không tự đổi ảnh thành video.
 - CAPTCHA/xác minh giữ profile mở: xử lý trên trình duyệt rồi đóng bằng nút của dòng trước khi chạy tiếp.
+
+### Đăng nhập và đăng video theo app tham khảo
+
+Đăng nhập mở trực tiếp trang email, nhập email/mật khẩu, chọn Email khi xuất hiện lựa chọn xác minh, lấy mốc thư trước khi yêu cầu mã và chờ 15 giây trước khi dò OTP. Sau xác nhận đăng nhập, chờ 30–60 giây rồi mở trang hồ sơ để lấy username và thông tin. Dùng lại context/tab GPM đang có.
+
+Đăng video mở TikTok Studio tiếng Việt, tìm ô tải file cả trong iframe, chờ xử lý, điền caption và bấm đúng nút Đăng; xử lý Đăng ngay nếu có. Chỉ ghi nhận thành công khi có dấu hiệu xuất bản mới hoặc chuyển sang trang quản lý. Sau đó giữ profile thêm 60 giây rồi xóa video nguồn nếu bật tùy chọn **Xóa video sau khi đăng thành công** (mặc định bật cho lượt chạy mới). Không xóa ảnh hay file văn bản đi kèm; kết quả chưa rõ thì giữ video. Caption nhập tay/mẫu và hashtag được giữ theo cấu hình, không thêm tiền tố số bài hay viết lại bằng AI.
+
+Tiến độ đã đăng và thời gian chờ còn lại được lưu trước khi cập nhật app, giúp tiếp tục chờ/dọn file mà không đăng lại. Xem `docs/REFERENCE_WORKFLOWS.md` để đối chiếu từng bước.
 
 ## API mail và dữ liệu riêng
 

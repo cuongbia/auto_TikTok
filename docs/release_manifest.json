@@ -1,6 +1,6 @@
 {
-  "version": "0.3.2",
-  "tests_passed": 115,
+  "version": "0.4.0",
+  "tests_passed": 145,
   "ui_pages": 5,
   "gpm_installed_chrome_cores": 13,
   "gpm_api_compatible_cores": [
@@ -36,27 +36,101 @@
   "source_sha256": {
     "main.py": "c7082d671a0df998782dd09c1015f75db62dd802bf5e31b3d053a6e83c1ae83b",
     "update_helper.py": "60fbdc4dc27d5cc08f56b01c81c54aa93a2e9d0375ecbfa7a3d422248cf438b2",
-    "autotik/__init__.py": "42e96caada445e526f0009678821e8fe755554e92762654e139dfc9b3359243b",
+    "autotik/__init__.py": "56ece2eb37b9f06630672e3618336542a08192f963042cd65c975bf433fb34ba",
+    "autotik/auth.py": "7c14120aedfc16ae517aeca7f11b8c31a67ec5c17c709fbc3044005806eda3cd",
+    "autotik/browser.py": "53427fdffb222c9746e224e7f9c471fa31e42459f2c04fa9f482c4dbdcb5f177",
     "autotik/cores.py": "0c218a07bcbe030ae59d36dd478ec40ce9f87ec4f609cf447f7a64e17e7a608e",
-    "autotik/engine.py": "68796d59e01e20a17cd86e44ae48137aab5868df41982f9c39c5abcbfd15e949",
+    "autotik/engine.py": "67bdff806f8990eb2869f72a0ecf87327a406d42cc460a8e78e32cfeec89a9c2",
     "autotik/gpm.py": "528d666cf6f9be93dd162a52bca58480c8c91ee7fdf3d5b34453d862c5d3172d",
-    "autotik/mail.py": "dfe1a2a80aac9208dedba19d38d11e422cc59a09de665164a8f8808663cc74f4",
-    "autotik/media.py": "ce378e8beba38ed22a1580111f9786eb2fc72f813ec3341242f2ec79d61753dc",
-    "autotik/models.py": "777c1758e0eec5edf4fd7fd026ac2d32bea2a9d3689508508e009cc1b6b73b47",
-    "autotik/profiles.py": "072eba5d45349211df807d1cd5801a764d76c619423d757f9fd9d4befac6bab2",
+    "autotik/mail.py": "98ea7f8c103ff5cfa3f4bc488d41ab40480d487dad1724cf52a573f84e07b9fa",
+    "autotik/media.py": "56922e7b33796e1c6e34ab34c0c1bd771ff2338d012b2f19b720ce9cb25be2ba",
+    "autotik/models.py": "9d336c070818c2a367831afa4ed9a6a829feca1ceebd569d282fee203b20722b",
+    "autotik/profiles.py": "2569886c0f4676e1e890f72b04b8482956b59d2aba84545afb1ef4c276becaf2",
+    "autotik/publishing.py": "8dbf2ed9bf0b726787ae80d90db4794b9435695d81acc010e1d5f050efa4d549",
     "autotik/release_config.py": "075645097c2875dca824899e5a2af184f3b2b08a896ae377481ada703483e65c",
     "autotik/security.py": "f7c4eb0d60324bf69222368febf29f7aa131cbb580435fb9307fab88c925cbbf",
-    "autotik/store.py": "7ed8b82b12b5aaf64ed6723732f2083934b94397e0453652e567722e08f9630f",
+    "autotik/store.py": "d97c4f340282a1bf37c3754aa797c886e870ddd19643047967f17e9c18161bf4",
     "autotik/theme.py": "1bbfd9610579bcca739d1d17218d2bdc741dbf41735dbc8d3d8bcc7a1d134516",
-    "autotik/tiktok.py": "de190cece12c9416474b87a4eb10e8ad9a91b721bfed01f18548ab8480d6d5db",
-    "autotik/ui.py": "6034089e0b9d5f19d04634613e9e8e4ae09f405a82ebe640d4e0f4185f8924fb",
+    "autotik/tiktok.py": "fd95ec9b2da9578c655e89ad470ecbc86611ff05ea2961e37d43de3f4119646c",
+    "autotik/ui.py": "a94b4ce3e7502c6fd3803df27ff04fefb68921b02a2e1fcfea3c1dcbc4ea3361",
     "autotik/updater.py": "abfb35dbf501aae2c850521627d9e302b11001a633995c98625d93527cf1a7fc"
   },
+  "gpm_all_compatible_cores_cdp": {
+    "real_gpm": true,
+    "before": 72,
+    "after": 72,
+    "cores": [
+      {
+        "core": "107.0.5304.8",
+        "reused_page": true,
+        "reused_context": true,
+        "no_defaults_supported": true
+      },
+      {
+        "core": "111.0.5563.50",
+        "reused_page": true,
+        "reused_context": true,
+        "no_defaults_supported": true
+      },
+      {
+        "core": "115.0.5790.75",
+        "reused_page": true,
+        "reused_context": true,
+        "no_defaults_supported": true
+      },
+      {
+        "core": "119.0.6045.124",
+        "reused_page": true,
+        "reused_context": true,
+        "no_defaults_supported": true
+      },
+      {
+        "core": "121.0.6167.140",
+        "reused_page": true,
+        "reused_context": true,
+        "no_defaults_supported": true
+      },
+      {
+        "core": "124.0.6367.29",
+        "reused_page": true,
+        "reused_context": true,
+        "no_defaults_supported": true
+      },
+      {
+        "core": "127.0.6533.73",
+        "reused_page": true,
+        "reused_context": true,
+        "no_defaults_supported": true
+      },
+      {
+        "core": "129.0.6533.73",
+        "reused_page": true,
+        "reused_context": true,
+        "no_defaults_supported": true
+      }
+    ]
+  },
+  "gpm_unlinked_delete": {
+    "real_gpm": true,
+    "unlinked_profiles_deleted": 2,
+    "recovery_required": false,
+    "account_removed": true,
+    "before": 82,
+    "after": 82
+  },
+  "reference_workflow_browser_fixtures": true,
   "exe_smoke": {
-    "version": "0.3.2",
+    "version": "0.4.0",
     "pages": 5,
     "accounts": 0,
     "visible": true,
+    "live_actions": 0
+  },
+  "update_installer": {
+    "install": true,
+    "rollback": true,
+    "resume": true,
+    "preserved_data": true,
     "live_actions": 0
   }
 }

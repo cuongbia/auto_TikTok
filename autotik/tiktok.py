@@ -4,6 +4,7 @@ import json
 import random
 import re
 import time
+from playwright.sync_api import Error as BrowserError
 
 from .mail import mail_provider
 from .models import AppError, NeedsManual
@@ -15,11 +16,14 @@ UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload?from=webapp"
 
 def visible(scope, selectors):
     for selector in selectors:
-        loc = scope.locator(selector)
-        for i in range(min(loc.count(), 12)):
-            item = loc.nth(i)
-            if item.is_visible():
-                return item
+        try:
+            loc = scope.locator(selector)
+            for i in range(min(loc.count(), 12)):
+                item = loc.nth(i)
+                if item.is_visible():
+                    return item
+        except BrowserError:
+            continue
     return None
 
 
@@ -40,7 +44,12 @@ def wait_for(page, predicate, control, seconds=30):
     while time.monotonic() < deadline:
         control.check()
         challenge(page)
-        result = predicate()
+        try:
+            result = predicate()
+        except BrowserError:
+            if page.is_closed():
+                raise NeedsManual("Cửa sổ TikTok đã đóng trong khi chờ; kiểm tra profile GPM.") from None
+            result = None
         if result:
             return result
         # Let Playwright dispatch page events while staying responsive to stop/pause.
@@ -49,60 +58,8 @@ def wait_for(page, predicate, control, seconds=30):
 
 
 def login(page, account, settings, control, report):
-    page.goto(HOME_URL, wait_until="domcontentloaded", timeout=45000)
-    if wait_for(page, lambda: logged_in(page), control, 6):
-        report("Phiên đăng nhập còn hiệu lực")
-        return
-    page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
-    control.wait(2)
-    challenge(page)
-    mail_input = visible(page, ["input[name='username']", "input[type='email']",
-                                "input[placeholder*='Email']", "input[placeholder*='email']"])
-    password_input = visible(page, ["input[type='password']"])
-    if not mail_input or not password_input:
-        raise NeedsManual("Không tìm thấy form email/mật khẩu. Dùng đăng nhập thủ công để kiểm tra giao diện.")
-    # account_id is deliberately never used as a login credential.
-    mail_input.fill(account["email"])
-    password_input.fill(account["password"])
-    provider, baseline = None, None
-    if settings["mail_api_key"]:
-        provider = mail_provider(account, settings)
-        baseline = provider.baseline(control)
-    button = visible(page, ["button[data-e2e='login-button']", "button[type='submit']"])
-    if button is None or not button.is_enabled():
-        raise NeedsManual("Nút đăng nhập chưa sẵn sàng. Kiểm tra tài khoản và form.")
-    report("Đang đăng nhập bằng email")
-    control.check()
-    button.click()
-    otp_selectors = ["input[autocomplete='one-time-code']", "input[name='code']", "input[placeholder*='6-digit']",
-                     "input[placeholder*='6 chữ số']", "input[placeholder*='Enter code']"]
-    result = wait_for(page, lambda: logged_in(page) or visible(page, otp_selectors), control, 25)
-    if logged_in(page):
-        return
-    if result:
-        if provider is None or baseline is None:
-            provider = mail_provider(account, settings)
-            raise NeedsManual("OTP đã được yêu cầu nhưng chưa có mốc thư mới. Đăng nhập thủ công hoặc chạy lại.")
-        send = visible(page, ["button:has-text('Send code')", "button:has-text('Gửi mã')"])
-        if send and send.is_enabled():
-            baseline = provider.baseline(control)
-            control.check()
-            send.click()
-        report("Đang chờ OTP email mới")
-        code = provider.wait_code(baseline, control, settings["otp_timeout"])
-        box = visible(page, otp_selectors)
-        if not box:
-            raise NeedsManual("Form OTP đã thay đổi. Kiểm tra profile.")
-        box.fill(code)
-        confirm = visible(page, ["button[data-e2e='verify-button']", "button[type='submit']",
-                                  "button:has-text('Continue')", "button:has-text('Tiếp tục')"])
-        if confirm is None or not confirm.is_enabled():
-            raise NeedsManual("Đã nhận OTP nhưng chưa tìm thấy nút xác nhận.")
-        control.check()
-        confirm.click()
-        if wait_for(page, lambda: logged_in(page), control, 25):
-            return
-    raise NeedsManual("Chưa xác nhận đăng nhập thành công. Kiểm tra mật khẩu, OTP hoặc xác minh trong profile.")
+    from .auth import login as reference_login
+    return reference_login(page, account, settings, control, report, provider_factory=mail_provider)
 
 
 def require_login(page, control):
@@ -178,93 +135,24 @@ def interact(page, settings, control, report, progress=None, save_progress=None)
 
 
 def upload(page, files, caption, kind, control, report, on_submit):
-    page.goto(UPLOAD_URL, wait_until="domcontentloaded", timeout=45000)
-    control.wait(3)
-    challenge(page)
-    if kind == "photo":
-        photos = visible(page, ["button:has-text('Upload photos')", "button:has-text('Tải ảnh lên')",
-                                "[role='tab']:has-text('Photo')", "[role='tab']:has-text('Ảnh')"])
-        if photos:
-            photos.click()
-            control.wait(1)
-    target = None
-    for frame in page.frames:
-        for element in frame.locator("input[type='file']").all():
-            accept = (element.get_attribute("accept") or "").lower()
-            if kind == "photo" and not any(t in accept for t in ("image", ".jpg", ".jpeg", ".png")):
-                continue
-            if kind == "video" and "image" in accept and "video" not in accept:
-                continue
-            target = element
-            break
-        if target is not None:
-            break
-    if target is None:
-        if kind == "photo":
-            raise NeedsManual("Giao diện TikTok này chưa có ô tải ảnh. Cần kiểm chứng hỗ trợ đăng ảnh trên profile này.")
-        raise NeedsManual("Không tìm thấy ô tải video. Kiểm tra TikTok Studio hoặc phiên đăng nhập.")
-    if len(files) > 1 and target.get_attribute("multiple") is None:
-        raise NeedsManual("Ô tải ảnh hiện chỉ nhận một file; không thể đăng bộ ảnh ở giao diện này.")
-    control.check()
-    report("Đang tải nội dung lên TikTok")
-    target.set_input_files([str(f.resolve()) for f in files], timeout=90000)
-    editor = None
-    work = None
-    deadline = time.monotonic() + 180
-    while time.monotonic() < deadline:
-        control.check()
-        challenge(page)
-        for frame in page.frames:
-            editor = visible(frame, ["[contenteditable='true'][data-text='true']", ".public-DraftEditor-content",
-                                     "[contenteditable='true'][role='textbox']", "[contenteditable='true']"])
-            if editor:
-                work = frame
-                break
-        if editor:
-            break
-        page.wait_for_timeout(500)
-    if not editor:
-        raise NeedsManual("Tải file chưa hoàn tất hoặc chưa tìm thấy ô caption.")
-    editor.fill(caption)
-    report("Đang chờ nút đăng sẵn sàng")
-    def post_button():
-        for button in work.get_by_role("button", name=re.compile(r"^(Post|Đăng)$", re.I)).all():
-            if button.is_visible() and button.is_enabled():
-                return button
-        return None
-    button = wait_for(page, post_button, control, 180)
-    if not button:
-        raise NeedsManual("Nút Đăng chưa sẵn sàng. Kiểm tra lỗi file, bản quyền hoặc trường bắt buộc.")
-    control.check()
-    # Persist before the click: an ambiguous network error must not make this content retryable.
-    on_submit()
-    report("Đã gửi lệnh đăng; đang xác nhận")
-    button.click(timeout=15000)
-    def confirmed():
-        for frame in page.frames:
-            success = visible(frame, ["text=/Your (video|post) (has been |was )?(uploaded|published|posted)/i",
-                                       "text=/Video của bạn đã được (đăng|tải lên)/i",
-                                       "text=/Bài (viết|đăng) của bạn đã được đăng/i"])
-            if success:
-                return True
-        return False
-    if not wait_for(page, confirmed, control, 90):
-        raise NeedsManual("Chưa xác nhận kết quả đăng. Nội dung được giữ lại, kiểm tra bài thực tế trước khi đăng lại.")
-    report("TikTok xác nhận đã đăng bài")
+    from .publishing import upload as reference_upload
+    return reference_upload(page, files, caption, kind, control, report, on_submit)
+
+
+def finish_upload(page, control, report, progress, save_progress):
+    from .publishing import finish_upload as reference_finish
+    return reference_finish(page, control, report, progress, save_progress)
 
 
 def account_info(page, control):
-    page.goto(HOME_URL, wait_until="domcontentloaded", timeout=45000)
+    if not re.search(r"tiktok\.com/@([^/?]+)", page.url):
+        page.goto("https://www.tiktok.com/profile", wait_until="domcontentloaded", timeout=45000)
     control.wait(2)
-    anchor = visible(page, ["a[data-e2e='nav-profile']", "a[data-e2e='profile-anchor']", "a[href^='/@'][aria-label='Profile']"])
-    if not anchor:
-        icon = visible(page, ["[data-e2e='nav-profile']", "[data-e2e='profile-icon']"])
-        if icon:
-            icon.click()
+    if not re.search(r"tiktok\.com/@([^/?]+)", page.url):
+        anchor = visible(page, ["a[data-e2e='nav-profile']", "a[data-e2e='profile-anchor']", "a[href^='/@'][aria-label='Profile']"])
+        if anchor:
+            anchor.click()
             control.wait(2)
-    else:
-        anchor.click()
-        control.wait(2)
     match = re.search(r"tiktok\.com/@([^/?]+)", page.url)
     if not match:
         raise AppError("Chưa xác định được trang hồ sơ của tài khoản đang đăng nhập.")

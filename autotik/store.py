@@ -15,6 +15,7 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.vault = SecretBox(self.path.parent)
         self.guard = threading.RLock()
+        self.creating_profiles = set()
         self.db = sqlite3.connect(str(path), check_same_thread=False, timeout=15)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
@@ -37,6 +38,12 @@ class Store:
             CREATE TABLE IF NOT EXISTS media_claims(digest TEXT, account_key TEXT, state TEXT,
                 job_id TEXT, path TEXT, caption TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY(digest,account_key));
+            CREATE TABLE IF NOT EXISTS media_cleanup(digest TEXT,path TEXT,not_before REAL,
+                state TEXT DEFAULT 'pending',last_error TEXT DEFAULT '',PRIMARY KEY(digest,path));
+            CREATE TABLE IF NOT EXISTS media_cleanup_requests(job_id TEXT,digest TEXT,path TEXT,PRIMARY KEY(job_id,digest,path));
+            CREATE TABLE IF NOT EXISTS profile_deletions(id TEXT PRIMARY KEY,account_key TEXT UNIQUE,
+                account_id TEXT,profile_id TEXT,profile_name TEXT,endpoint TEXT,gpm_path TEXT,gpm_mode TEXT,
+                excluded_ids TEXT,state TEXT DEFAULT 'pending',last_error TEXT DEFAULT '',next_try REAL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, mode TEXT, secret TEXT, state TEXT, paused INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS update_requests(id TEXT PRIMARY KEY, run_id TEXT, version TEXT, state TEXT);
             CREATE TABLE IF NOT EXISTS profile_creations(account_key TEXT PRIMARY KEY,
@@ -57,6 +64,8 @@ class Store:
         # A crash must never silently release browser/proxy ownership or retry a submitted post.
         self.db.execute("UPDATE jobs SET state='interrupted',updated=CURRENT_TIMESTAMP WHERE state IN ('queued','running')")
         self.db.execute("DELETE FROM media_claims WHERE state='reserved' AND job_id IN (SELECT id FROM jobs WHERE state='interrupted')")
+        self.db.execute("UPDATE media_cleanup SET state='pending' WHERE state='working'")
+        self.db.execute("UPDATE profile_deletions SET state='pending' WHERE state='working'")
         self.db.commit()
         bootstrap = self.path.parent / "mail-bootstrap.enc"
         if bootstrap.is_file():
@@ -146,6 +155,28 @@ class Store:
             self.db.executemany("INSERT INTO leases VALUES(?,?)", ((r, owner) for r in resources))
             return True
 
+    def adopt_manual(self, resources, job_id, account_key):
+        """Transfer only this app's idle/manual session, never an active worker."""
+        with self.guard, self.db:
+            target = self.db.execute("SELECT account_key,state FROM jobs WHERE id=?", (job_id,)).fetchone()
+            profile = next((r for r in resources if r.startswith("profile:")), None)
+            lease = self.db.execute("SELECT owner FROM leases WHERE resource=?", (profile,)).fetchone()
+            if not target or target[0] != account_key or target[1] != "queued" or not lease:
+                return False
+            if not self.db.execute("SELECT 1 FROM sessions WHERE profile_id=?", (profile[8:],)).fetchone():
+                return False
+            old_owner = lease[0]
+            old_job = self.db.execute("SELECT account_key,state FROM jobs WHERE id=?", (old_owner,)).fetchone()
+            if not old_owner.startswith("manual:") and not (old_job and old_job[0] == account_key and old_job[1] in ("manual", "needs_manual")):
+                return False
+            held = {r[0] for r in self.db.execute("SELECT resource FROM leases WHERE owner=?", (old_owner,))}
+            if held != set(resources):
+                return False
+            self.db.execute("UPDATE leases SET owner=? WHERE owner=?", (job_id, old_owner))
+            if old_job:
+                self.db.execute("UPDATE jobs SET state='closed',detail='Chuyển phiên thủ công sang tác vụ mới' WHERE id=?", (old_owner,))
+            return True
+
     def release(self, owner):
         with self.guard, self.db:
             self.db.execute("DELETE FROM leases WHERE owner=?", (owner,))
@@ -189,16 +220,77 @@ class Store:
             self.db.execute("DELETE FROM profile_creations WHERE account_key=?", (key,))
             self.db.execute("DELETE FROM accounts WHERE key=?", (key,))
 
+    def request_profile_delete(self, account, settings):
+        """Forget the selected row immediately; retain only the GPM deletion target."""
+        with self.guard, self.db:
+            existing = self.db.execute("SELECT id FROM profile_deletions WHERE account_key=?", (account["key"],)).fetchone()
+            if existing:
+                return existing[0]
+            request = uuid.uuid4().hex
+            excluded = [r[0] for r in self.db.execute("SELECT profile_id FROM accounts WHERE key!=? AND profile_id!=''", (account["key"],))]
+            self.db.execute("""INSERT INTO profile_deletions(id,account_key,account_id,profile_id,profile_name,endpoint,gpm_path,gpm_mode,excluded_ids)
+                VALUES(?,?,?,?,?,?,?,?,?)""", (request, account["key"], account["account_id"], account["profile_id"],
+                account["profile_name"], settings["gpm_url"].rstrip("/"), settings.get("gpm_path", ""), settings.get("gpm_mode", "auto"), json.dumps(excluded)))
+            self.db.execute("UPDATE jobs SET state='cancelled',detail='Người dùng đã xóa tài khoản' WHERE account_key=? AND state IN ('queued','update_wait')", (account["key"],))
+            self.db.execute("DELETE FROM media_claims WHERE account_key=? AND state='reserved' AND job_id IN (SELECT id FROM jobs WHERE state='cancelled')", (account["key"],))
+            self.db.execute("DELETE FROM profile_creations WHERE account_key=?", (account["key"],))
+            self.db.execute("DELETE FROM accounts WHERE key=?", (account["key"],))
+            self.db.execute("INSERT INTO events(account_key,message) VALUES(?,?)", (account["key"], "Đã xóa tài khoản " + account["account_id"] + "; đang dọn profile GPM"))
+            return request
+
+    def profile_deletion_requests(self, ids=None):
+        with self.guard:
+            rows = [dict(r) for r in self.db.execute("SELECT * FROM profile_deletions WHERE state='pending' AND next_try<=?", (time.time(),))]
+        return [r for r in rows if ids is None or r["id"] in ids]
+
+    def claim_profile_deletion(self, request):
+        with self.guard, self.db:
+            if request["account_key"] in self.creating_profiles:
+                return False
+            if self.db.execute("SELECT 1 FROM jobs WHERE account_key=? AND state='running'", (request["account_key"],)).fetchone():
+                return False
+            return self.db.execute("UPDATE profile_deletions SET state='working' WHERE id=? AND state='pending'", (request["id"],)).rowcount == 1
+
+    def profile_deletion_result(self, request_id, done, error=""):
+        with self.guard, self.db:
+            self.db.execute("UPDATE profile_deletions SET state=?,last_error=?,next_try=? WHERE id=?",
+                            ("done" if done else "pending", error, 0 if done else time.time()+15, request_id))
+            if done:
+                self.db.execute("DELETE FROM profile_creations WHERE account_key=(SELECT account_key FROM profile_deletions WHERE id=?)", (request_id,))
+                self.db.execute("UPDATE media_claims SET state='abandoned' WHERE account_key=(SELECT account_key FROM profile_deletions WHERE id=?) AND state IN ('reserved','submitted')", (request_id,))
+
+    def profile_deletion_pending(self, account_id, endpoint):
+        with self.guard:
+            return bool(self.db.execute("SELECT 1 FROM profile_deletions WHERE (account_id=? OR profile_name=?) AND endpoint=? AND state!='done'", (account_id, account_id, endpoint.rstrip("/"))).fetchone())
+
+    def deleting_profile_ids(self, endpoint):
+        with self.guard:
+            return {r[0] for r in self.db.execute("SELECT profile_id FROM profile_deletions WHERE endpoint=? AND state!='done' AND profile_id!=''", (endpoint.rstrip("/"),))}
+
     def creation_attempt(self, key):
         with self.guard:
             row = self.db.execute("SELECT * FROM profile_creations WHERE account_key=?", (key,)).fetchone()
             return dict(row) if row else None
 
+    def creation_started(self, key):
+        with self.guard:
+            if not self.db.execute("SELECT 1 FROM accounts WHERE key=?", (key,)).fetchone():
+                return False
+            self.creating_profiles.add(key)
+            return True
+
+    def creation_finished(self, key):
+        with self.guard:
+            self.creating_profiles.discard(key)
+
     def begin_creation(self, key, token, endpoint, before_ids, core_version=""):
         with self.guard, self.db:
+            if not self.db.execute("SELECT 1 FROM accounts WHERE key=?", (key,)).fetchone():
+                return False
             try:
                 self.db.execute("INSERT INTO profile_creations(account_key,token,endpoint,before_ids,state,core_version) VALUES(?,?,?,?,?,?)",
                                 (key, token, endpoint, json.dumps(before_ids), "submitted", core_version))
+                return True
             except sqlite3.IntegrityError:
                 raise AppError("Đã có lần tạo profile chưa xử lý. Khôi phục liên kết trước khi tạo lại.") from None
 
@@ -254,7 +346,11 @@ class Store:
                 LEFT JOIN accounts a ON e.account_key=a.key ORDER BY e.id DESC LIMIT 500""")]
 
     def claim_media(self, digest, account_key, job_id, path, caption, shared):
+        import os
+        path = os.path.normcase(str(Path(path).resolve()))
         with self.guard, self.db:
+            if self.db.execute("SELECT 1 FROM media_cleanup WHERE digest=? AND path=? AND state IN ('pending','working')", (digest, path)).fetchone():
+                return False
             if self.db.execute("SELECT 1 FROM media_claims WHERE digest=? AND account_key=?", (digest, account_key)).fetchone():
                 return False
             if not shared and self.db.execute("SELECT 1 FROM media_claims WHERE digest=?", (digest,)).fetchone():
@@ -262,6 +358,36 @@ class Store:
             self.db.execute("INSERT INTO media_claims(digest,account_key,state,job_id,path,caption) VALUES(?,?,'reserved',?,?,?)",
                             (digest, account_key, job_id, path, caption))
             return True
+
+    def queue_cleanup(self, digest, path, not_before, job_id=""):
+        import os
+        path = os.path.normcase(str(Path(path).resolve()))
+        with self.guard, self.db:
+            if job_id and self.db.execute("INSERT OR IGNORE INTO media_cleanup_requests VALUES(?,?,?)", (job_id, digest, path)).rowcount == 0:
+                return
+            self.db.execute("""INSERT INTO media_cleanup(digest,path,not_before) VALUES(?,?,?)
+                ON CONFLICT(digest,path) DO UPDATE SET
+                not_before=CASE WHEN state IN ('deleted','retained') THEN excluded.not_before ELSE MIN(not_before,excluded.not_before) END,
+                state=CASE WHEN state IN ('deleted','retained') THEN 'pending' ELSE state END""", (digest, path, not_before))
+
+    def pending_cleanup(self):
+        with self.guard:
+            return [dict(r) for r in self.db.execute("SELECT * FROM media_cleanup WHERE state='pending' AND not_before<=? LIMIT 32", (time.time(),))]
+
+    def acquire_cleanup(self, record):
+        import os
+        with self.guard, self.db:
+            for row in self.db.execute("SELECT path FROM media_claims WHERE digest=? AND state IN ('reserved','submitted')", (record["digest"],)):
+                if os.path.normcase(str(Path(row[0]).resolve())) == record["path"]:
+                    return False
+            cursor = self.db.execute("UPDATE media_cleanup SET state='working' WHERE digest=? AND path=? AND state='pending' AND not_before<=?",
+                                     (record["digest"], record["path"], time.time()))
+            return cursor.rowcount == 1
+
+    def cleanup_result(self, record, state, error=""):
+        with self.guard, self.db:
+            self.db.execute("UPDATE media_cleanup SET state=?,last_error=?,not_before=CASE WHEN ?='pending' THEN ? ELSE not_before END WHERE digest=? AND path=?",
+                            (state, error, state, time.time()+30, record["digest"], record["path"]))
 
     def media_state(self, job_id, state):
         with self.guard, self.db:

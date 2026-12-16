@@ -41,6 +41,8 @@ jobs:
         run: python -m unittest discover -s tests -p test_profiles.py -v
       - name: Test account table interactions
         run: python -m unittest discover -s tests -p test_account_ui.py -v
+      - name: Test reference flow, post hold and confirmed-video cleanup
+        run: python -m unittest discover -s tests -p test_reference_flow.py -v
       - name: Build both executables
         shell: cmd
         run: Build.bat

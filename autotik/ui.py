@@ -203,6 +203,8 @@ class MainWindow(QMainWindow):
         self.installing_update = False
         self.downloaded_update = None
         self.monitor_busy = False
+        self.deletion_busy = False
+        self.closing = False
         self.closed_observations = {}
         self.setWindowTitle("auto_TikTok")
         self.resize(1450, 900)
@@ -264,6 +266,9 @@ class MainWindow(QMainWindow):
         self.profile_timer = QTimer(self)
         self.profile_timer.timeout.connect(self.monitor_profiles)
         self.profile_timer.start(3000)
+        self.deletion_timer = QTimer(self)
+        self.deletion_timer.timeout.connect(self.flush_profile_deletions)
+        self.deletion_timer.start(5000)
 
     def navigate(self, index):
         self.stack.setCurrentIndex(index)
@@ -385,6 +390,7 @@ class MainWindow(QMainWindow):
         form.addRow("Loại bài", self.input("media_kind", "combo", [("Video", "video"), ("Ảnh / bộ ảnh", "photo")]))
         form.addRow("Số ảnh mỗi bài", self.input("photo_count", "spin", minimum=1, maximum=35))
         form.addRow("Dùng cùng file giữa các tài khoản", self.input("allow_shared_media", "check"))
+        form.addRow("Xóa video gốc sau khi xác nhận đăng và chờ 60s", self.input("delete_video_after_post", "check"))
         form.addRow("Nguồn caption", self.input("caption_mode", "combo", [("Nhập thủ công", "manual"), ("Ngẫu nhiên từ mẫu", "templates")]))
         form.addRow("Caption thủ công", self.input("caption", "text"))
         form.addRow("Caption mẫu (mỗi dòng một mẫu)", self.input("captions", "text"))
@@ -413,32 +419,7 @@ class MainWindow(QMainWindow):
                                    button("Gán cho tài khoản đã chọn", self.assign_proxies)))
         form.addRow(actions)
         layout.addWidget(group)
-        layout.addWidget(label("Định dạng: IP:Port:tk:mk|link xoay. GPM chỉ nhận phần trước dấu |. Chọn tài khoản ở trang Tài khoản trước khi gán.", "subtitle"))
-
-    def history_page(self, layout):
-        layout.addWidget(label("Lịch sử tác vụ và file đã giữ chỗ/gửi đăng. Kết quả chưa rõ được giữ lại để tránh đăng trùng.", "subtitle"))
-        layout.addLayout(self.row(button("Làm mới lịch sử", self.refresh_history),
-                                  button("Xử lý bài chưa rõ kết quả", self.resolve_media)))
-        self.history = QPlainTextEdit()
-        self.history.setReadOnly(True)
-        layout.addWidget(self.history, 1)
-
-    def settings_page(self, layout):
-        group, form = self.form_group("Cập nhật online")
-        self.version_label = label("Phiên bản hiện tại: " + __version__)
-        self.update_status = label("Chưa kiểm tra phiên bản mới", "subtitle")
-        form.addRow(self.version_label)
-        form.addRow("Repository GitHub", self.input("github_repo"))
-        form.addRow("GitHub token (chỉ dùng cho repo riêng tư)", self.input("github_token", "password"))
-        form.addRow("Tự kiểm tra khi mở app và mỗi 6 giờ", self.input("auto_check_updates", "check"))
-        form.addRow(self.update_status)
-        controls = QWidget()
-        self.update_button = button("Cập nhật và tiếp tục", self.install_update, "primary")
-        self.update_button.setEnabled(False)
-        controls.setLayout(self.row(button("Kiểm tra phiên bản", self.check_updates), self.update_button))
-        form.addRow(controls)
-        layout.addWidget(group)
-        group, form = self.form_group("GPM và chạy đồng thời")
+        layout.addWidget(label("Định dạng…507 tokens truncated…= self.form_group("GPM và chạy đồng thời")
         form.addRow("Số luồng", self.input("threads", "spin", minimum=1, maximum=50))
         form.addRow("Đường dẫn GPM", self.browse_field("gpm_path", True))
         form.addRow("Local API", self.input("gpm_url"))
@@ -671,20 +652,42 @@ class MainWindow(QMainWindow):
     def delete_profile(self, accounts=None):
         try:
             accounts = accounts if accounts is not None else self.selected()
-            if self.busy or self.update_pending or (self.engine and self.engine.running):
-                raise AppError("Dừng tác vụ trước khi xóa profile.")
             if not accounts:
-                raise AppError("Không có profile để xóa.")
-            if QMessageBox.question(self, "Xóa profile GPM", f"Xóa {len(accounts)} tài khoản đã chọn và profile đã liên kết trên GPM? Cookie và dữ liệu trình duyệt sẽ mất.\nTài khoản có lần tạo chưa rõ kết quả sẽ được giữ lại để khôi phục liên kết.",
+                return
+            if QMessageBox.question(self, "Xóa tài khoản và profile", f"Đồng ý xóa {len(accounts)} tài khoản đã chọn và các profile tương ứng trên GPM?",
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
-            settings = self.collect_settings()
-            def remove():
-                for a in accounts:
-                    Profiles(self.store, settings).delete(a)
-            self.async_task(remove, mutate=True)
+            if self.engine:
+                self.engine.cancel_accounts({a["key"] for a in accounts})
+            for account in accounts:
+                self.store.request_profile_delete(account, self.settings)
+            self.refresh()
+            self.statusBar().showMessage(f"Đã xóa {len(accounts)} tài khoản. App tự hoàn tất xóa profile GPM, không cần khôi phục liên kết.")
+            QTimer.singleShot(0, self.flush_profile_deletions)
         except AppError as exc:
             self.error(str(exc))
+
+    def flush_profile_deletions(self):
+        if self.closing or self.deletion_busy or self.busy or self.update_pending or self.installing_update:
+            return
+        if not self.store.profile_deletion_requests() and not self.store.pending_cleanup():
+            return
+        self.deletion_busy = True
+        settings = dict(self.settings)
+        busy_accounts = self.engine.active_accounts() if self.engine else set()
+        task = Task(lambda: Profiles(self.store, settings).process_deletions(busy_accounts=busy_accounts))
+        self.tasks.add(task)
+        def result(value):
+            if value["pending"]:
+                self.statusBar().showMessage("Tài khoản đã xóa. Còn profile GPM đang dọn nền; app sẽ tự tiếp tục khi kết nối sẵn sàng.")
+            elif value["done"]:
+                self.statusBar().showMessage("Đã xóa xong tài khoản và profile tương ứng trên GPM.")
+        def finished():
+            self.deletion_busy = False
+            self.tasks.discard(task)
+        task.signals.result.connect(result)
+        task.signals.finished.connect(finished)
+        QThreadPool.globalInstance().start(task)
 
     def import_proxies(self):
         text, ok = QInputDialog.getMultiLineText(self, "Nhập proxy", "Mỗi dòng: IP:Port:tk:mk|link xoay")
@@ -912,24 +915,31 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self.installing_update:
+            self.closing = True
+            self.deletion_timer.stop()
+            self.profile_timer.stop()
             event.accept()
             return
         if self.update_pending:
             self.error("Đang chuẩn bị cập nhật. Đợi quá trình lưu tiến độ hoàn tất.")
             event.ignore()
             return
-        self.profile_timer.stop()
-        if self.monitor_busy:
-            event.ignore()
-            QTimer.singleShot(200, self.close)
-            return
         if self.busy or (self.engine and self.engine.running):
             self.error("Đang có tác vụ. Bấm Dừng và đợi hoàn tất trước khi đóng app.")
             event.ignore()
             return
+        self.profile_timer.stop()
+        self.deletion_timer.stop()
+        if self.monitor_busy or self.deletion_busy:
+            event.ignore()
+            QTimer.singleShot(200, self.close)
+            return
         if not self.save_settings(quiet=True):
+            self.profile_timer.start(3000)
+            self.deletion_timer.start(5000)
             event.ignore()
             return
+        self.closing = True
         event.accept()
 
     def menu_accounts(self, keys):
@@ -1147,7 +1157,7 @@ class MainWindow(QMainWindow):
         self.async_task(lambda: GitHubUpdates(settings["github_repo"], settings["github_token"]).download(release, target), downloaded)
 
     def finish_update(self):
-        if not self.downloaded_update or self.busy or self.monitor_busy:
+        if not self.downloaded_update or self.busy or self.monitor_busy or self.deletion_busy:
             QTimer.singleShot(200, self.finish_update)
             return
         if self.engine and self.engine.running:

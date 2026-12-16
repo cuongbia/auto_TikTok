@@ -1,0 +1,271 @@
+"""Reference Studio flow: file/frame/CDP, caption, Post, Post now, content page."""
+import re
+from urllib.parse import urlsplit
+from playwright.sync_api import Error as BrowserError
+from . import tiktok as web
+from .models import NeedsManual
+
+STUDIO_UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload?from=webapp&lang=vi-VN&tab=video"
+CONTENT_URL = "https://www.tiktok.com/tiktokstudio/content"
+POST_SETTLE_SECONDS = 60
+
+
+def scopes(page):
+    return list(page.frames)
+
+
+def ready_button(button):
+    return (button.is_visible() and button.is_enabled()
+            and button.get_attribute("disabled") is None
+            and "disabled" not in (button.get_attribute("class") or "").lower()
+            and all((button.get_attribute(name) or "").lower() != "true"
+                    for name in ("aria-disabled", "data-disabled", "data-loading")))
+
+
+def content_page(page):
+    parsed = urlsplit(page.url)
+    return parsed.hostname in ("www.tiktok.com", "tiktok.com") and parsed.path.startswith("/tiktokstudio/content")
+
+
+def check_login(page):
+    if "/login" in urlsplit(page.url).path.lower():
+        raise NeedsManual("TikTok Studio chuyển về đăng nhập; giữ profile để đăng nhập lại.")
+
+
+def dismiss_popups(page, control):
+    for frame in scopes(page):
+        cancel = web.visible(frame, ["[role='dialog']:has-text('muốn thoát') button:text-is('Hủy')",
+                                     "[role='dialog']:has-text('không được lưu') button:text-is('Hủy')",
+                                     "[role='dialog']:has-text('want to leave') button:text-is('Cancel')",
+                                     "[role='dialog']:has-text('want to exit') button:text-is('Cancel')"])
+        if cancel:
+            control.check()
+            cancel.click()
+        for selector in ("button:text-is('Đã hiểu')", "button:text-is('Got it')",
+                         "button:text-is('Chấp nhận tất cả')", "button:text-is('Accept all')",
+                         "[role='dialog'] button:text-is('Bật')", "[role='dialog'] button:text-is('Turn on')"):
+            popup = web.visible(frame, [selector])
+            if popup and popup.is_enabled():
+                control.check()
+                popup.click()
+
+
+def file_target(page, kind):
+    for frame in scopes(page):
+        for target in frame.locator("input[type='file']").all():
+            accept = (target.get_attribute("accept") or "").lower()
+            if kind == "photo" and not any(t in accept for t in ("image", ".jpg", ".jpeg", ".png")):
+                continue
+            if kind == "video" and "image" in accept and "video" not in accept:
+                continue
+            return frame, target
+    return None
+
+
+def cdp_file(page, files):
+    session = page.context.new_cdp_session(page)
+    try:
+        root = session.send("DOM.getDocument")["root"]["nodeId"]
+        node = session.send("DOM.querySelector", {"nodeId": root, "selector": "input[type='file']"}).get("nodeId")
+        if not node:
+            return False
+        attributes = session.send("DOM.getAttributes", {"nodeId": node}).get("attributes", [])
+        attrs = dict(zip(attributes[::2], attributes[1::2]))
+        accept = attrs.get("accept", "").lower()
+        if "image" in accept and "video" not in accept:
+            return False
+        session.send("DOM.setFileInputFiles", {"nodeId": node, "files": [str(p.resolve()) for p in files]})
+        return True
+    finally:
+        try:
+            session.detach()
+        except BrowserError:
+            pass
+
+
+def ordered_scopes(page, preferred=None):
+    frames = scopes(page)
+    return ([preferred] if preferred else []) + [f for f in frames if f != preferred]
+
+
+def caption_editor(page, preferred=None):
+    for frame in ordered_scopes(page, preferred):
+        editor = web.visible(frame, ["div.notranslate[contenteditable='true']",
+                                     "[data-e2e='caption-input'] [contenteditable='true']",
+                                     "[data-e2e='caption-editor'] [contenteditable='true']",
+                                     ".public-DraftEditor-content[contenteditable='true']",
+                                     "[contenteditable='true'][role='textbox']", "[contenteditable='true']"])
+        if editor:
+            return editor
+    return None
+
+
+def write_caption(editor, caption, control):
+    control.check()
+    editor.scroll_into_view_if_needed()
+    editor.click()
+    try:
+        editor.evaluate("""(el,text) => {
+            el.focus(); const range=document.createRange(); range.selectNodeContents(el);
+            const selection=window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+            document.execCommand('delete'); document.execCommand('insertText',false,text);
+            el.dispatchEvent(new Event('input',{bubbles:true}));
+        }""", caption)
+        if editor.inner_text().strip() != caption.strip():
+            editor.fill(caption)
+    except BrowserError:
+        editor.fill(caption)
+
+
+def post_button(page, preferred=None):
+    for frame in scopes(page):
+        target = web.visible(frame, ["button[data-e2e='post_video_button']"])
+        if target:
+            return target if ready_button(target) else None
+    for frame in ordered_scopes(page, preferred):
+        for target in reversed(frame.get_by_role("button", name=re.compile(r"^\s*(Đăng|Post)\s*$", re.I)).all()):
+            if ready_button(target):
+                return target
+    return None
+
+
+def publication_evidence(page):
+    evidence = set()
+    for frame in scopes(page):
+        for selector in ["text=/Your (video|post) (has been |was )?(uploaded|published|posted)/i",
+                               "text=/Video của bạn đã được (đăng|tải lên)/i",
+                               "text=/Bài (viết|đăng) của bạn đã được đăng/i",
+                               "button:text-is('Quản lý bài đăng')", "button:text-is('Manage your posts')",
+                         "button:text-is('Đăng một video khác')", "button:text-is('Upload another video')"]:
+            for item in frame.locator(selector).all()[:16]:
+                if item.is_visible():
+                    evidence.add(item.inner_text().strip())
+    return evidence
+
+
+def success(page, baseline):
+    return content_page(page) or bool(publication_evidence(page) - baseline)
+
+
+def upload(page, files, caption, kind, control, report, on_submit):
+    report("[75%] Mở TikTok Studio Tải lên như app tham khảo")
+    page.goto(STUDIO_UPLOAD_URL, wait_until="domcontentloaded", timeout=45000)
+    if kind == "photo":
+        photos = web.visible(page, ["button:has-text('Upload photos')", "button:has-text('Tải ảnh lên')",
+                                    "[role='tab']:has-text('Photo')", "[role='tab']:has-text('Ảnh')"])
+        if photos:
+            photos.click()
+    report("[78%] Chờ ô tải nội dung; kiểm tra trang chính và iframe")
+    def find_input():
+        check_login(page)
+        dismiss_popups(page, control)
+        return file_target(page, kind)
+    target = web.wait_for(page, find_input, control, 35)
+    if not target:
+        if kind == "photo":
+            raise NeedsManual("Giao diện này chưa có ô tải ảnh; không chuyển ảnh thành video.")
+        try:
+            loaded = cdp_file(page, files)
+        except BrowserError:
+            loaded = False
+        if not loaded:
+            raise NeedsManual("Không tìm thấy ô tải video sau 35 giây. Kiểm tra Studio/proxy trong profile.")
+    else:
+        frame, element = target
+        if len(files) > 1 and element.get_attribute("multiple") is None:
+            raise NeedsManual("Ô tải ảnh hiện tại không nhận bộ ảnh.")
+        control.check()
+        report("[82%] Nạp file trực tiếp từ ổ đĩa")
+        loaded = False
+        if kind == "video" and frame == page.main_frame and any(p.stat().st_size > 50 * 1024 * 1024 for p in files):
+            try:
+                loaded = cdp_file(page, files)
+            except BrowserError:
+                pass
+        if not loaded:
+            try:
+                element.set_input_files([str(p.resolve()) for p in files], timeout=90000)
+            except BrowserError:
+                if kind != "video" or frame != page.main_frame or not cdp_file(page, files):
+                    raise NeedsManual("Chưa nạp được file vào Studio; giữ profile để kiểm tra.") from None
+    report("[85%] Chờ TikTok tải và mã hóa nội dung (12s)")
+    control.wait(12)
+    dismiss_popups(page, control)
+    work_frame = target[0] if target else page.main_frame
+    editor = web.wait_for(page, lambda: caption_editor(page, work_frame), control, 30)
+    if not editor:
+        raise NeedsManual("Chưa có ô caption; chưa gửi lệnh đăng.")
+    report("[90%] Điền nguyên caption và hashtag đã chọn")
+    write_caption(editor, caption, control)
+    def ready_post():
+        check_login(page)
+        dismiss_popups(page, control)
+        return post_button(page, work_frame)
+    report("[92%] Chờ nút Đăng chính sẵn sàng")
+    button = web.wait_for(page, ready_post, control, 180)
+    if not button:
+        raise NeedsManual("Nút Đăng chưa sẵn sàng; kiểm tra tải file/bản quyền. Chưa gửi bài.")
+    control.check()
+    baseline = publication_evidence(page)
+    on_submit()
+    report("[93%] Bấm Đăng; chờ popup Đăng ngay hoặc xác nhận xuất bản")
+    try:
+        button.scroll_into_view_if_needed()
+        button.click(timeout=15000)
+    except BrowserError:
+        raise NeedsManual("Đã bắt đầu gửi bài nhưng click chưa rõ kết quả. Giữ profile và không tự đăng lại.") from None
+    confirmed_click = False
+    def confirmation():
+        nonlocal confirmed_click
+        check_login(page)
+        dismiss_popups(page, control)
+        if success(page, baseline):
+            return True
+        if not confirmed_click:
+            for frame in scopes(page):
+                confirm = web.visible(frame, ["[role='dialog'] button:text-is('Đăng ngay')",
+                                              "[role='dialog'] button:text-is('Post now')",
+                                              "button:text-is('Đăng ngay')", "button:text-is('Post now')"])
+                if confirm and ready_button(confirm):
+                    control.check()
+                    report("[94%] Popup Tiếp tục đăng: bấm Đăng ngay")
+                    confirmed_click = True
+                    confirm.click(timeout=15000)
+                    return success(page, baseline)
+        return False
+    if not web.wait_for(page, confirmation, control, 180):
+        raise NeedsManual("Chưa có xác nhận xuất bản sau lệnh Đăng/Đăng ngay. Giữ file và profile; không tự gửi lại.")
+    report("[95%] TikTok đã xác nhận xuất bản")
+
+
+def finish_upload(page, control, report, progress, save_progress):
+    if progress.get("content_checked") and not content_page(page) and not any(web.visible(frame, ["button[data-e2e='post_video_button']"]) for frame in scopes(page)):
+        page.goto(CONTENT_URL, wait_until="domcontentloaded", timeout=45000)
+    if not progress.get("content_checked"):
+        for _ in range(15):
+            control.check()
+            if content_page(page):
+                break
+            dismiss_popups(page, control)
+            manage = next((b for frame in scopes(page) for b in frame.locator("button:text-is('Quản lý bài đăng'), button:text-is('Manage your posts')").all()
+                           if b.is_visible() and b.is_enabled()), None)
+            if manage:
+                manage.click()
+            if content_page(page):
+                break
+            control.wait(1)
+        if not content_page(page) and not any(web.visible(frame, ["button[data-e2e='post_video_button']"]) for frame in scopes(page)):
+            page.goto(CONTENT_URL, wait_until="domcontentloaded", timeout=45000)
+        progress["content_checked"] = True
+        save_progress()
+    remaining = progress.setdefault("remaining", POST_SETTLE_SECONDS)
+    while remaining > 0:
+        if hasattr(control, "boundary"):
+            control.boundary()
+        report(f"[97%] Đã đăng; chờ xác nhận trên Studio ({remaining}s)")
+        step = min(10, remaining)
+        control.wait(step)
+        remaining -= step
+        progress["remaining"] = remaining
+        save_progress()
+    report("[100%] Hoàn tất thời gian xác nhận bài đăng")

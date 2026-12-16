@@ -11,11 +11,14 @@ from autotik.models import DEFAULT_SETTINGS, NeedsManual, parse_account
 
 
 class Control:
+    def __init__(self):
+        self.waits = []
+
     def check(self):
         pass
 
     def wait(self, seconds):
-        pass
+        self.waits.append(seconds)
 
 
 class BrowserTests(unittest.TestCase):
@@ -23,7 +26,9 @@ class BrowserTests(unittest.TestCase):
     def setUpClass(cls):
         cls.playwright = sync_playwright().start()
         cls.browser = cls.playwright.chromium.launch(
-            executable_path=r"C:\Program Files\Google\Chrome\Application\chrome.exe", headless=True)
+            executable_path=r"C:\Program Files\Google\Chrome\Application\chrome.exe", headless=True,
+            proxy={"server": "http://127.0.0.1:9"},
+            args=["--disable-background-networking", "--disable-component-update", "--disable-sync"])
 
     @classmethod
     def tearDownClass(cls):
@@ -36,6 +41,7 @@ class BrowserTests(unittest.TestCase):
         self.context.route("**/*", lambda route: route.fulfill(status=200, content_type="text/html", body=self.html(route.request.url)))
         self.login_html = "<html><body>Logged out</body></html>"
         self.upload_html = ""
+        self.frame_html = ""
         self.control = Control()
         self.real_wait = tiktok.wait_for
         self.timeout_patch = patch("autotik.tiktok.wait_for", side_effect=lambda page, predicate, control, seconds=30:
@@ -47,19 +53,103 @@ class BrowserTests(unittest.TestCase):
         self.context.close()
 
     def html(self, url):
+        if "/fixture_upload_frame" in url:
+            return self.frame_html
         if "/login/" in url:
             return self.login_html
         if "/tiktokstudio/upload" in url:
             return self.upload_html
+        if "/profile" in url:
+            return "<a data-e2e='nav-profile' href='/@fixture_user'>Profile</a>"
         return "<html><body>Logged out</body></html>"
+
+    def test_reference_email_method_split_otp_next_and_profile(self):
+        self.login_html = """<input name='username'><input type='password'><button type='submit' onclick='submitted()'>Log in</button>
+        <script>
+        function submitted(){document.body.innerHTML=`<div class='pc-home-item' onclick='chooseEmail()'>Email</div><button onclick='sessionStorage.setItem("phone","wrong")'>Phone</button>`;}
+        function chooseEmail(){sessionStorage.setItem('method','email');document.body.innerHTML=`<div role='dialog'>Nhập mã gồm 6 chữ số
+            <input maxlength='1'><input maxlength='1'><input maxlength='1'><input maxlength='1'><input maxlength='1'><input maxlength='1'>
+            <button onclick='verified()'>Next</button></div>`;}
+        function verified(){sessionStorage.setItem('entered',Array.from(document.querySelectorAll('input')).map(x=>x.value).join(''));
+            document.body.innerHTML='<a data-e2e="nav-profile" href="/@fixture_user">Profile</a>';}
+        </script>"""
+        class Mail:
+            reads = 0
+            def baseline(inner, control=None):
+                inner.reads += 1
+                return {str(inner.reads)}
+            def wait_code(inner, baseline, control, seconds):
+                self.assertEqual(baseline, {"2"})
+                return "012345"
+        logs = []
+        with patch("autotik.tiktok.mail_provider", return_value=Mail()):
+            result = tiktok.login(self.page, dict(parse_account("id|fixture@example.com|pass").__dict__), dict(DEFAULT_SETTINGS, mail_api_key="fixture_key"), self.control, logs.append)
+        self.assertEqual(result["username"], "fixture_user")
+        self.assertEqual(self.page.evaluate("sessionStorage.getItem('method')"), "email")
+        self.assertIsNone(self.page.evaluate("sessionStorage.getItem('phone')"))
+        self.assertEqual(self.page.evaluate("sessionStorage.getItem('entered')"), "012345")
+        self.assertTrue(any("/profile" in s for s in logs))
+        self.assertNotIn("012345", " ".join(logs))
+        self.assertGreaterEqual(sum(self.control.waits), 50)
+        self.assertLessEqual(sum(self.control.waits), 90)
+
+    def test_reference_iframe_caption_and_post_now_do_not_click_navigation(self):
+        self.upload_html = """<button onclick="sessionStorage.setItem('wrong_nav','yes')">Post</button>
+        <div contenteditable='true' id='search'>Search</div><iframe src='/fixture_upload_frame'></iframe>"""
+        self.frame_html = """<input type='file' accept='video/mp4' style='display:none'>
+        <div class='notranslate' contenteditable='true'></div>
+        <button onclick="sessionStorage.setItem('post_count',Number(sessionStorage.getItem('post_count')||0)+1);
+        document.querySelector('#confirm').style.display='block'">Post</button>
+        <div role='dialog' id='confirm' style='display:none'><button onclick="sessionStorage.setItem('caption',document.querySelector('[contenteditable]').innerText);
+        sessionStorage.setItem('confirm_count',Number(sessionStorage.getItem('confirm_count')||0)+1);window.top.location.href='/tiktokstudio/content'">Post now</button></div>"""
+        submits = []
+        with tempfile.TemporaryDirectory() as root:
+            file = Path(root)/"fixture.mp4"; file.write_bytes(b"fixture")
+            tiktok.upload(self.page, [file], "Giữ nguyên #vn", "video", self.control, lambda text: None, lambda: submits.append(True))
+        self.assertEqual(submits, [True])
+        self.assertEqual(self.page.evaluate("sessionStorage.getItem('caption')"), "Giữ nguyên #vn")
+        self.assertEqual(self.page.evaluate("sessionStorage.getItem('post_count')"), "1")
+        self.assertEqual(self.page.evaluate("sessionStorage.getItem('confirm_count')"), "1")
+        self.assertIsNone(self.page.evaluate("sessionStorage.getItem('wrong_nav')"))
+        self.assertIn("/tiktokstudio/content", self.page.url)
+
+    def test_post_now_click_alone_is_not_publication_confirmation(self):
+        self.upload_html = """<input type='file' accept='video/mp4'><div contenteditable='true'></div>
+        <button data-e2e='post_video_button' onclick="document.querySelector('#confirm').style.display='block'">Post</button>
+        <div role='dialog' id='confirm' style='display:none'><button onclick="sessionStorage.setItem('clicked','yes')">Post now</button></div>"""
+        submits = []
+        with tempfile.TemporaryDirectory() as root:
+            file = Path(root)/"fixture.mp4"; file.write_bytes(b"fixture")
+            with self.assertRaises(NeedsManual):
+                tiktok.upload(self.page, [file], "caption", "video", self.control, lambda text: None, lambda: submits.append(True))
+            self.assertTrue(file.exists())
+        self.assertEqual(submits, [True])
+        self.assertEqual(self.page.evaluate("sessionStorage.getItem('clicked')"), "yes")
+
+    def test_preexisting_upload_toast_is_not_post_confirmation(self):
+        self.upload_html = """<input type='file' accept='video/mp4'><div contenteditable='true'></div>
+        <p>Your video has been uploaded</p><button data-e2e='post_video_button'>Post</button>"""
+        with tempfile.TemporaryDirectory() as root:
+            file = Path(root)/"fixture.mp4"; file.write_bytes(b"fixture")
+            with self.assertRaises(NeedsManual):
+                tiktok.upload(self.page, [file], "caption", "video", self.control, lambda text: None, lambda: None)
+
+    def test_password_login_can_finish_when_mail_is_unavailable_but_otp_is_not_requested(self):
+        from autotik.models import AppError
+        self.login_html = """<input name='username'><input type='password'>
+        <button type='submit' onclick="document.body.innerHTML='&lt;a data-e2e=nav-profile&gt;Profile&lt;/a&gt;'">Log in</button>"""
+        provider = type("Mail", (), {"baseline": lambda *a: (_ for _ in ()).throw(AppError("mail unavailable"))})()
+        with patch("autotik.tiktok.mail_provider", return_value=provider):
+            result = tiktok.login(self.page, dict(parse_account("id|fixture@example.com|password").__dict__), dict(DEFAULT_SETTINGS, mail_api_key="fixture_key"), self.control, lambda text: None)
+        self.assertEqual(result["username"], "fixture_user")
 
     def test_email_login_uses_mail_not_id_and_verifies_otp(self):
         self.login_html = """<input name='username'><input type='password'>
         <button data-e2e='login-button' onclick="window.credentials=[document.querySelector('input[name=username]').value,
-        document.querySelector('input[type=password]').value]; document.querySelector('#otp').style.display='block'">Log in</button>
+        document.querySelector('input[type=password]').value]; sessionStorage.setItem('credentials',JSON.stringify(window.credentials)); document.querySelector('#otp').style.display='block'">Log in</button>
         <div id='otp' style='display:none'><input name='code'>
         <button data-e2e='verify-button' onclick="window.otp=document.querySelector('input[name=code]').value;
-        document.body.insertAdjacentHTML('beforeend', '&lt;a data-e2e=nav-profile&gt;Profile&lt;/a&gt;')">Verify</button></div>"""
+        sessionStorage.setItem('otp',window.otp); document.body.innerHTML='&lt;a data-e2e=nav-profile&gt;Profile&lt;/a&gt;'">Verify</button></div>"""
         account = dict(parse_account("never_login_with_id|x@hotmail.com|mailpass|tikpass").__dict__)
         class Mail:
             def baseline(self, control=None):
@@ -69,8 +159,8 @@ class BrowserTests(unittest.TestCase):
                 return "000123"
         with patch("autotik.tiktok.mail_provider", return_value=Mail()):
             tiktok.login(self.page, account, dict(DEFAULT_SETTINGS, mail_api_key="example"), self.control, lambda text: None)
-        self.assertEqual(self.page.evaluate("window.credentials"), ["x@hotmail.com", "tikpass"])
-        self.assertEqual(self.page.evaluate("window.otp"), "000123")
+        self.assertEqual(self.page.evaluate("JSON.parse(sessionStorage.getItem('credentials'))"), ["x@hotmail.com", "tikpass"])
+        self.assertEqual(self.page.evaluate("sessionStorage.getItem('otp')"), "000123")
 
     def test_existing_session_never_requests_mail(self):
         self.context.unroute("**/*")

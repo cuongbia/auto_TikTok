@@ -95,5 +95,6 @@ DEFAULT_SETTINGS = {
     "media_dir": "", "media_kind": "video", "caption_mode": "manual",
     "caption": "", "captions": "", "hashtags": "", "photo_count": 1,
     "allow_shared_media": True, "otp_timeout": 120, "theme": "dark",
+    "delete_video_after_post": True,
     "github_repo": "", "github_token": "", "auto_check_updates": True,
 }

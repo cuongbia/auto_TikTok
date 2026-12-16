@@ -10,6 +10,7 @@ class Profiles:
     def __init__(self, store, settings, gpm=None):
         self.store, self.settings = store, settings
         self.gpm = gpm or GPM(settings)
+        self.injected_gpm = gpm is not None
 
     def import_and_create(self, credentials):
         self.store.import_accounts(credentials)
@@ -22,6 +23,10 @@ class Profiles:
         outcomes = []
         for saved in accounts:
             account = self.store.account(saved["key"])
+            if not account:
+                continue
+            if self.store.profile_deletion_pending(account["account_id"], self.settings["gpm_url"]):
+                raise AppError("Profile cũ đang được xóa khỏi GPM. Đợi hoàn tất xóa trước khi tạo lại tài khoản này.")
             if account["profile_id"]:
                 outcomes.append((account["key"], "existing"))
                 continue
@@ -38,15 +43,24 @@ class Profiles:
             token = "auto_TikTok:" + uuid.uuid4().hex
             before_ids = [str(p["id"]) for p in profiles]
             core = self.gpm.select_core()
-            self.store.begin_creation(account["key"], token, self.settings["gpm_url"].rstrip("/"), before_ids, core_version=core)
+            if not self.store.begin_creation(account["key"], token, self.settings["gpm_url"].rstrip("/"), before_ids, core_version=core):
+                continue
+            if not self.store.creation_started(account["key"]):
+                continue
             try:
+                if self.store.account(account["key"]) is None:
+                    continue
                 profile = self.gpm.create(account["account_id"], account["proxy"], note=token, core_version=core)
+                if self.store.account(account["key"]) is None:
+                    continue
                 if str(profile["id"]) in before_ids:
                     raise AppError("GPM trả ID đã tồn tại trước lần tạo; chưa gắn vào tài khoản.")
                 self.store.link_created_profile(account["key"], profile["id"], account["account_id"])
                 profiles.append(dict(profile, name=account["account_id"]))
                 outcomes.append((account["key"], "created"))
             except AppError as exc:
+                if self.store.account(account["key"]) is None:
+                    continue
                 try:
                     profiles = self.gpm.profiles()
                     recovered = self._reconcile(account, self.store.creation_attempt(account["key"]), profiles)
@@ -60,6 +74,8 @@ class Profiles:
                 self.store.update(account["key"], status="Tạo profile chưa được xác nhận; kiểm tra GPM trước khi thử lại")
                 # No automatic replay of an ambiguous create operation.
                 raise
+            finally:
+                self.store.creation_finished(account["key"])
         return outcomes
 
     def retry_missing_profiles(self, accounts, confirmed=False):
@@ -110,9 +126,10 @@ class Profiles:
         self.gpm.ready()
         profiles = self.gpm.profiles()
         claimed = {a["profile_id"] for a in self.store.accounts() if a["profile_id"]}
+        claimed.update(self.store.deleting_profile_ids(self.settings["gpm_url"]))
         return [(a, [{"id": str(p["id"]), "name": self._name(p)} for p in profiles
                      if str(p["id"]) not in claimed and self._name(p) == a["account_id"]])
-                for a in accounts if not a["profile_id"]]
+                for a in accounts if not a["profile_id"] and not self.store.profile_deletion_pending(a["account_id"], self.settings["gpm_url"])]
 
     def open(self, account):
         if not account["profile_id"]:
@@ -155,22 +172,65 @@ class Profiles:
         self.store.update(account["key"], status="Profile đã đóng")
 
     def delete(self, account):
-        self.gpm.ready()
-        if account["profile_id"]:
-            owned = self.store.session(account["profile_id"]) or any(
-                r["resource"] == "profile:" + account["profile_id"] for r in self.store.leases())
+        request = self.store.request_profile_delete(account, self.settings)
+        return self.process_deletions([request])
+
+    def process_deletions(self, request_ids=None, busy_accounts=()):
+        result = {"done": 0, "pending": 0}
+        for request in self.store.profile_deletion_requests(request_ids):
+            if request["account_key"] in busy_accounts or not self.store.claim_profile_deletion(request):
+                result["pending"] += 1
+                continue
+            settings = dict(self.settings, gpm_url=request["endpoint"], gpm_path=request["gpm_path"], gpm_mode=request["gpm_mode"])
+            same_target = all(settings[k] == self.settings.get(k, "") for k in ("gpm_url", "gpm_path", "gpm_mode"))
             try:
-                self.close(account)
-            except AppError:
-                if owned:
-                    raise
-            self.gpm.delete(account["profile_id"])
-            if any(str(p["id"]) == account["profile_id"] for p in self.gpm.profiles()):
-                raise AppError("GPM vẫn còn profile sau lệnh xóa. Giữ tài khoản trong app để kiểm tra.")
-        elif self.store.creation_attempt(account["key"]) or any(
-                self._name(p) == account["account_id"] for p in self.gpm.profiles()):
-            raise AppError("Tài khoản chưa gắn ID nhưng có thể đã tạo profile. Khôi phục liên kết profile trước khi xóa.")
-        self.store.delete_account(account["key"])
+                client = self.gpm if self.injected_gpm or same_target else GPM(settings)
+                client.detect()
+                client.check_target()
+                profiles = client.profiles()
+                excluded = set(json.loads(request["excluded_ids"]))
+                currently_bound = {a["profile_id"] for a in self.store.accounts() if a["profile_id"]}
+                if request["profile_id"] and request["profile_id"] in currently_bound:
+                    raise AppError("Profile đã được gắn sang tài khoản khác; chưa xóa profile ngoài phạm vi đã chọn")
+                excluded.update(currently_bound)
+                names = {request["account_id"], request["profile_name"]} - {""}
+                targets = [p for p in profiles if str(p["id"]) == request["profile_id"]
+                           or (str(p["id"]) not in excluded and self._name(p) in names)]
+                for profile in targets:
+                    pid = str(profile["id"])
+                    cdp = self.store.session(pid)
+                    owners = {r["owner"] for r in self.store.leases() if r["resource"] == "profile:" + pid}
+                    try:
+                        client.close(pid, cdp=cdp)
+                    except AppError:
+                        if cdp and client.cdp_state(cdp) != "closed":
+                            raise
+                    client.delete(pid)
+                    if any(str(p["id"]) == pid for p in client.profiles()):
+                        raise AppError("GPM chưa hoàn tất xóa; yêu cầu được giữ để tiếp tục tự động")
+                    self.store.remove_session(pid)
+                    for owner in owners:
+                        self.store.release(owner)
+                pid = request["profile_id"]
+                if pid and not any(str(p["id"]) == pid for p in targets):
+                    cdp = self.store.session(pid)
+                    if cdp and client.cdp_state(cdp) != "closed":
+                        client.close(pid, cdp=cdp)
+                    self.store.remove_session(pid)
+                    owners = {r["owner"] for r in self.store.leases() if r["resource"] == "profile:" + pid}
+                    for owner in owners:
+                        self.store.release(owner)
+                self.store.profile_deletion_result(request["id"], True)
+                result["done"] += 1
+            except Exception:
+                self.store.profile_deletion_result(request["id"], False, "Chờ GPM kết nối/hoàn tất xóa; tự thử lại, không cần khôi phục liên kết")
+                result["pending"] += 1
+        from .media import cleanup_posted_videos
+        try:
+            cleanup_posted_videos(self.store)
+        except Exception:
+            pass
+        return result
 
     def proxy(self, account, value):
         spec = parse_proxy(value)

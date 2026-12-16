@@ -390,6 +390,7 @@ class WorkerTests(unittest.TestCase):
         self.page = MagicMock()
         context = MagicMock()
         context.new_page.return_value = self.page
+        context.pages = [self.page]
         browser = MagicMock()
         browser.contexts = [context]
         self.playwright = MagicMock()
@@ -397,12 +398,14 @@ class WorkerTests(unittest.TestCase):
         self.patches = [
             patch("autotik.engine.GPM", return_value=self.gpm),
             patch("autotik.engine.sync_playwright", return_value=self.playwright),
+            patch("autotik.browser.browser_socket", side_effect=lambda endpoint: endpoint),
             patch("autotik.engine.rotate_proxy", side_effect=lambda *args: self.order.append("rotate")),
             patch("autotik.engine.tiktok.login", side_effect=lambda *args: self.order.append("login")),
             patch("autotik.engine.tiktok.interact", side_effect=lambda *args, **kwargs: self.order.append("interact")),
             patch("autotik.engine.tiktok.account_info", return_value={"username": "fixture"}),
             patch("autotik.engine.reserve_media", return_value=([Path("fixture.mp4")], "caption")),
             patch("autotik.engine.tiktok.upload", side_effect=lambda *args: (self.order.append("upload"), args[-1]())),
+            patch("autotik.engine.tiktok.finish_upload", side_effect=lambda *args: self.order.append("settle")),
         ]
         for p in self.patches:
             p.start()
@@ -418,7 +421,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.order[:2], ["verify", "rotate"])
         self.assertEqual(self.order[2][0], "wait")
         self.assertTrue(5 <= self.order[2][1] <= 10)
-        self.assertEqual(self.order[3:], ["open", "login", "interact", "upload", "close"])
+        self.assertEqual(self.order[3:], ["open", "login", "interact", "upload", "settle", "close"])
         self.assertEqual(self.store.leases(), [])
         self.assertIsNone(self.store.session("profile1"))
 
@@ -436,6 +439,22 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.store.session("profile1"), "http://127.0.0.1:12345")
         self.assertNotIn("rotate", self.order)
         self.page.goto.assert_called_once()
+
+    def test_login_reuses_session_already_opened_by_this_app(self):
+        self.store.save_session("profile1", "http://127.0.0.1:12345")
+        self.gpm.cdp_state.return_value = "open"
+        self.engine._worker(self.account, self.job, "login", 0)
+        self.gpm.start.assert_not_called()
+        self.gpm.close.assert_called_once()
+        self.assertEqual(self.store.leases(), [])
+
+    def test_action_closes_existing_owned_browser_before_rotation(self):
+        self.store.save_session("profile1", "http://127.0.0.1:12345")
+        self.gpm.cdp_state.return_value = "open"
+        self.engine._worker(self.account, self.job, "full", 0)
+        self.assertEqual(self.order[:3], ["verify", "close", "rotate"])
+        self.gpm.start.assert_called_once()
+        self.assertEqual(self.gpm.close.call_count, 2)
 
     def test_failed_close_does_not_release_proxy(self):
         self.gpm.close.side_effect = AppError("Still running")

@@ -1,10 +1,11 @@
 import hashlib
 from pathlib import Path
 import random
+import time
 
 from .models import AppError
 
-VIDEO_EXTS = {".mp4", ".mov", ".webm", ".m4v"}
+VIDEO_EXTS = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 
@@ -65,3 +66,37 @@ def reserve_media(store, account, settings, job_id, check=lambda: None):
     except Exception:
         store.release_unsubmitted(job_id)
         raise
+
+
+def queue_posted_video_cleanup(store, job_id, wait_seconds=60):
+    for record in store.job_media(job_id):
+        if record["state"] in ("confirmed", "confirmed_manual") and Path(record["path"]).suffix.lower() in VIDEO_EXTS:
+            store.queue_cleanup(record["digest"], record["path"], time.time()+wait_seconds, job_id=job_id)
+
+
+def cleanup_posted_videos(store, report=lambda text: None):
+    """Delete only the confirmed bytes, after the hold, with no other reader job."""
+    for record in store.pending_cleanup():
+        if not store.acquire_cleanup(record):
+            continue
+        path = Path(record["path"])
+        try:
+            if not path.exists():
+                store.cleanup_result(record, "deleted")
+                continue
+            if path.is_symlink() or not path.is_file():
+                store.cleanup_result(record, "retained", "Giữ file liên kết hoặc đường dẫn không phải file")
+                continue
+            before = path.stat()
+            digest = digest_file(path)
+            after = path.stat()
+            if digest != record["digest"] or (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
+                store.cleanup_result(record, "retained", "Giữ file vì nội dung đã thay đổi sau khi đăng")
+                report("Giữ video gốc vì file đã được thay đổi sau khi đăng")
+                continue
+            path.unlink()
+            store.cleanup_result(record, "deleted")
+            report("Đã xóa video gốc sau khi xác nhận đăng và hết thời gian chờ")
+        except OSError:
+            store.cleanup_result(record, "pending", "Chưa xóa được video; sẽ kiểm tra lại sau")
+            report("Video đã đăng; chưa xóa được file gốc, đã lưu yêu cầu dọn lại")

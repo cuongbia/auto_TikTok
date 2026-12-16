@@ -121,6 +121,33 @@ class AccountUITests(unittest.TestCase):
         service.retry_missing_profiles.assert_called_once_with(accounts, confirmed=True)
         service.ensure_profiles.assert_not_called()
 
+    def test_delete_uncertain_row_only_asks_once_and_removes_it_immediately(self):
+        accounts = self.retry_account()
+        self.window.recover_profiles = MagicMock()
+        with patch("autotik.ui.QMessageBox.question", return_value=QMessageBox.Yes) as question, patch.object(self.window, "flush_profile_deletions"):
+            self.window.delete_profile(accounts)
+            self.app.processEvents()
+        question.assert_called_once()
+        self.assertIsNone(self.store.account(accounts[0]["key"]))
+        self.assertIsNone(self.store.creation_attempt(accounts[0]["key"]))
+        self.window.recover_profiles.assert_not_called()
+
+    def test_delete_during_an_import_still_removes_selected_row(self):
+        account = self.store.accounts()[0]
+        self.window.busy = True
+        with patch("autotik.ui.QMessageBox.question", return_value=QMessageBox.Yes), patch.object(self.window, "flush_profile_deletions"):
+            self.window.delete_profile([account])
+            self.app.processEvents()
+        self.window.busy = False
+        self.assertIsNone(self.store.account(account["key"]))
+
+    def test_declining_delete_preserves_the_account(self):
+        account = self.store.accounts()[0]
+        with patch("autotik.ui.QMessageBox.question", return_value=QMessageBox.No) as question:
+            self.window.delete_profile([account])
+        question.assert_called_once()
+        self.assertIsNotNone(self.store.account(account["key"]))
+
 
 if __name__ == "__main__":
     unittest.main()
