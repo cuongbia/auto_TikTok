@@ -2,6 +2,10 @@
 
 Phiên bản 0.2.0 bổ sung kiểm tra GitHub Releases, cập nhật từ app và tiếp tục lượt chạy từ điểm đã lưu. Hướng dẫn: `docs/ONLINE_UPDATE.md`. Bản EXE cần giữ cả `auto_TikTok_updater.exe` và thư mục `_internal` cạnh app.
 
+Repository công khai: https://github.com/cuongbia/auto_TikTok
+
+Tải bản Windows mới nhất: https://github.com/cuongbia/auto_TikTok/releases/latest
+
 Ứng dụng Windows riêng: Python 3.11+, PySide6, Playwright, SQLite. Mã nguồn được triển khai trong dự án NuoiNickTik; không chỉnh sửa app tham khảo.
 
 ## Mở app

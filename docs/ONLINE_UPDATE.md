@@ -36,11 +36,10 @@ Quy trình phát hành tiếp theo:
 # Tăng __version__ trong autotik/__init__.py trước.
 git add autotik main.py update_helper.py tools tests docs README.md Build.bat .github .gitignore requirements.txt
 git commit -m "Release next version"
-git tag v0.3.0
-git push origin main --tags
+git push origin main
 ```
 
-Tag trong ví dụ phải được thay bằng phiên bản thực tế. Repo cần cho phép GitHub Actions ghi Releases. App dùng tải HTTPS và checksum từ chính repository đã chọn; chưa dùng ký mã Windows Authenticode hoặc chữ ký release độc lập.
+Workflow tự tạo tag từ phiên bản thực tế. Repo cần cho phép GitHub Actions ghi Releases. App dùng tải HTTPS và checksum từ chính repository đã chọn; chưa dùng ký mã Windows Authenticode hoặc chữ ký release độc lập.
 
 ## Phạm vi kiểm chứng
 

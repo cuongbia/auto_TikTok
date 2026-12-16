@@ -7,7 +7,7 @@
   "source_sha256": {
     "main.py": "c7082d671a0df998782dd09c1015f75db62dd802bf5e31b3d053a6e83c1ae83b",
     "update_helper.py": "60fbdc4dc27d5cc08f56b01c81c54aa93a2e9d0375ecbfa7a3d422248cf438b2",
-    "autotik/__init__.py": "fb94d7db6e05823954a3da3f94a2ecd61591b334cb1edabe536ac7ce4d84ac0b",
+    "autotik/__init__.py": "bd25a55a310286e66d953be0fd3296ca91a66b3233acf36006db394b4b413b1e",
     "autotik/engine.py": "37818e63a38ee9726e675de0abac2d5edd55e32533d3f689fa07058f94a95ef5",
     "autotik/gpm.py": "5ad73de38ce33ff9a9c86d8174866731bd396cfc471261c5e3b521e513e99c56",
     "autotik/mail.py": "dfe1a2a80aac9208dedba19d38d11e422cc59a09de665164a8f8808663cc74f4",
@@ -38,5 +38,14 @@
       "live_actions": 0
     }
   ],
-  "github_release_status": "pending"
+  "github_release_status": "published",
+  "github_release_url": "https://github.com/cuongbia/auto_TikTok/releases/tag/v0.2.0",
+  "github_release_source_commit": "d3a838fd5c9e3e05fc8f4f817547f69e47f22a1e",
+  "github_workflow_run_id": 49701479504,
+  "public_online_check": true,
+  "public_download": {
+    "verified": true,
+    "bytes": 114243627,
+    "sha256": "2c37b083d0184cddfdcd76aaa5bb824d1447780b8cc755bf0344113169566cab"
+  }
 }

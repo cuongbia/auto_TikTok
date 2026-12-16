@@ -20,6 +20,8 @@ Ngày báo cáo: 16/12/2026.
 | GitHub Releases, checksum, ZIP path, bảo toàn data, rollback | Qua kiểm tra mô phỏng |
 | Tiếp tục job sau cập nhật, bỏ qua bước hoàn tất, số video còn lại | Qua kiểm tra mô phỏng |
 | Bộ cập nhật EXE thật, thay runtime, khởi động lại, tiếp tục và rollback | Qua cả hai tình huống cài thành công và bản mới không mở được; dùng dữ liệu giả, không chạy GPM/TikTok |
-| Push lên repository/GitHub Release thật | Chờ kết nối GitHub |
+| Push lên repository/GitHub Release thật | Đã phát hành v0.2.0 tại cuongbia/auto_TikTok; workflow 49701479504 thành công toàn bộ |
+| Kiểm tra phiên bản bằng client thật với GitHub công khai | Nhận v0.2.0 khi so với 0.1.0; trả đang mới nhất khi so với 0.2.0 |
+| Tải gói công khai bằng chính client cập nhật | Thành công: 114.243.627 byte, SHA-256 khớp digest GitHub; 2c37b083d0184cddfdcd76aaa5bb824d1447780b8cc755bf0344113169566cab |
 
 Các giới hạn trên được giữ rõ ràng để không coi kiểm tra mô phỏng là bằng chứng đã đăng thành công trên nền tảng thật. Mã nguồn, dữ liệu và bản đóng gói của app tham khảo không bị chỉnh sửa.
