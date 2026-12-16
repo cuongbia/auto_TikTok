@@ -25,5 +25,39 @@
     "autotik/tiktok.py": "de190cece12c9416474b87a4eb10e8ad9a91b721bfed01f18548ab8480d6d5db",
     "autotik/ui.py": "876992b36e10d770e699b817d786bde08cc9d78336d02b7a4e5808f26766248f",
     "autotik/updater.py": "abfb35dbf501aae2c850521627d9e302b11001a633995c98625d93527cf1a7fc"
+  },
+  "exe_smoke": {
+    "version": "0.3.0",
+    "pages": 5,
+    "accounts": 0,
+    "visible": true,
+    "live_actions": 0
+  },
+  "installer_integration": [
+    {
+      "scenario": "install",
+      "state": "installed",
+      "resume": true,
+      "preserved_data": true,
+      "live_actions": 0
+    },
+    {
+      "scenario": "rollback",
+      "state": "rolled_back",
+      "resume": true,
+      "preserved_data": true,
+      "live_actions": 0
+    }
+  ],
+  "github_release_status": "published",
+  "github_release_url": "https://github.com/cuongbia/auto_TikTok/releases/tag/v0.3.0",
+  "github_release_source_commit": "9a5256d978105b57e8d6f90df91819d8f725d0e6",
+  "github_workflow_run_id": 49746397722,
+  "public_online_check": true,
+  "public_download": {
+    "verified": true,
+    "version": "0.3.0",
+    "bytes": 114261118,
+    "sha256": "2f746ae95144a4ed1131e3837d4dbaaef8a792432a8dee5f68e5903f27c12797"
   }
 }
