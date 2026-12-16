@@ -443,7 +443,7 @@ class MainWindow(QMainWindow):
         form.addRow("Đường dẫn GPM", self.browse_field("gpm_path", True))
         form.addRow("Local API", self.input("gpm_url"))
         form.addRow("Loại GPM", self.input("gpm_mode", "combo", [("Tự nhận diện", "auto"), ("GPM cũ (v3)", "legacy"), ("GPM Global (v1)", "global")]))
-        form.addRow("Chrome core khi tạo profile", label("Ngẫu nhiên từ các Chrome core đã cài trong GPM"))
+        form.addRow("Chrome core khi tạo profile", label("Ngẫu nhiên core đã cài và tương thích Local API GPM"))
         layout.addWidget(group)
         group, form = self.form_group("Email và giao diện")
         form.addRow("Thời gian chờ OTP (giây)", self.input("otp_timeout", "spin", minimum=30, maximum=600))
@@ -971,7 +971,14 @@ class MainWindow(QMainWindow):
         try:
             self.ensure_idle(accounts)
             settings = self.collect_settings()
-            self.async_task(lambda: Profiles(self.store, settings).ensure_profiles(accounts), mutate=True)
+            pending = [a for a in accounts if not a["profile_id"] and self.store.creation_attempt(a["key"])]
+            if pending:
+                if QMessageBox.question(self, "Đối chiếu và thử tạo lại", "Có lần tạo profile chưa rõ kết quả. Đối chiếu GPM trước khi thử lại?\nProfile đã tìm thấy sẽ được gắn lại; chỉ tạo mới khi không thấy profile trùng tên. Nếu vẫn có request đang xử lý trong GPM, hãy đợi hoàn tất trước.",
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return
+                self.async_task(lambda: Profiles(self.store, settings).retry_missing_profiles(accounts, confirmed=True), mutate=True)
+            else:
+                self.async_task(lambda: Profiles(self.store, settings).ensure_profiles(accounts), mutate=True)
         except AppError as exc:
             self.error(str(exc))
 

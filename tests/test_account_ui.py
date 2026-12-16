@@ -7,7 +7,7 @@ from unittest.mock import patch, MagicMock
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton, QMenu
+from PySide6.QtWidgets import QApplication, QPushButton, QMenu, QMessageBox
 from autotik.store import Store
 from autotik.models import parse_account
 from autotik.ui import MainWindow
@@ -99,6 +99,27 @@ class AccountUITests(unittest.TestCase):
         menu = self.menu(2)
         next(a for a in menu.actions() if a.text() == "Khôi phục liên kết profile").trigger()
         self.assertEqual([a["key"] for a in self.window.recover_profiles.call_args.args[0]], [rows[2]["key"]])
+
+    def retry_account(self):
+        account = self.store.accounts()[0]
+        self.store.update(account["key"], profile_id="")
+        self.store.begin_creation(account["key"], "old", "http://127.0.0.1:19995", [])
+        return [self.store.account(account["key"])]
+
+    def test_declining_retry_never_starts_a_request(self):
+        accounts = self.retry_account()
+        with patch("autotik.ui.QMessageBox.question", return_value=QMessageBox.No), patch.object(self.window, "async_task") as task:
+            self.window.create_missing_profiles(accounts)
+        task.assert_not_called()
+
+    def test_confirmed_retry_uses_checked_recovery_path(self):
+        accounts = self.retry_account()
+        service = MagicMock()
+        with patch("autotik.ui.QMessageBox.question", return_value=QMessageBox.Yes), patch.object(self.window, "async_task") as task, patch("autotik.ui.Profiles", return_value=service):
+            self.window.create_missing_profiles(accounts)
+            task.call_args.args[0]()
+        service.retry_missing_profiles.assert_called_once_with(accounts, confirmed=True)
+        service.ensure_profiles.assert_not_called()
 
 
 if __name__ == "__main__":

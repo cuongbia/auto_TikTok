@@ -4,7 +4,50 @@ import os
 from pathlib import Path
 import re
 import stat
+import hashlib
+from functools import lru_cache
 from urllib.parse import urlsplit
+
+
+# Verified against this exact legacy executable. Disk Chrome versions and API
+# catalog identifiers differ for 129; newer disk cores are not in its API catalog.
+# Scope by binary digest so a future GPM build keeps its own capabilities.
+LEGACY_API_CATALOGS = {
+    "f861c9505331643eaf27c46771231a3da48ba638fffd8589b4aaab00d0a92306": {
+        "107.0.5304.8": "107.0.5304.8", "111.0.5563.50": "111.0.5563.50",
+        "115.0.5790.75": "115.0.5790.75", "119.0.6045.124": "119.0.6045.124",
+        "121.0.6167.140": "121.0.6167.140", "124.0.6367.29": "124.0.6367.29",
+        "127.0.6533.73": "127.0.6533.73", "129.0.6668.59": "129.0.6533.73",
+    }
+}
+
+
+@lru_cache(maxsize=16)
+def _binary_digest(path, modified, size):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def installation_digest(settings, mode):
+    configured = Path(settings["gpm_path"]) if settings.get("gpm_path") else None
+    if configured and configured.is_dir():
+        configured = configured / ("GPMLoginGlobal.exe" if mode == "global" else "GPMLogin.exe")
+    if not configured:
+        roots = running_roots(mode == "global")
+        if len(roots) == 1:
+            configured = roots[0] / ("GPMLoginGlobal.exe" if mode == "global" else "GPMLogin.exe")
+    try:
+        info = configured.stat()
+        return _binary_digest(str(configured.resolve()), info.st_mtime_ns, info.st_size)
+    except (OSError, AttributeError):
+        return None
+
+
+def api_versions(settings, mode):
+    installed = installed_versions(settings, mode)
+    catalog = LEGACY_API_CATALOGS.get(installation_digest(settings, mode)) if mode == "legacy" else None
+    if catalog is None:
+        return installed
+    return list(dict.fromkeys(catalog[v] for v in installed if v in catalog))
 
 
 def file_version(path):

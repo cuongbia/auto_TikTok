@@ -37,15 +37,16 @@ class Profiles:
                 raise AppError("GPM đã có profile trùng tên tài khoản. Dùng Khôi phục liên kết profile để chọn đúng profile, tránh tạo trùng.")
             token = "auto_TikTok:" + uuid.uuid4().hex
             before_ids = [str(p["id"]) for p in profiles]
-            self.store.begin_creation(account["key"], token, self.settings["gpm_url"].rstrip("/"), before_ids)
+            core = self.gpm.select_core()
+            self.store.begin_creation(account["key"], token, self.settings["gpm_url"].rstrip("/"), before_ids, core_version=core)
             try:
-                profile = self.gpm.create(account["account_id"], account["proxy"], note=token)
+                profile = self.gpm.create(account["account_id"], account["proxy"], note=token, core_version=core)
                 if str(profile["id"]) in before_ids:
                     raise AppError("GPM trả ID đã tồn tại trước lần tạo; chưa gắn vào tài khoản.")
                 self.store.link_created_profile(account["key"], profile["id"], account["account_id"])
                 profiles.append(dict(profile, name=account["account_id"]))
                 outcomes.append((account["key"], "created"))
-            except AppError:
+            except AppError as exc:
                 try:
                     profiles = self.gpm.profiles()
                     recovered = self._reconcile(account, self.store.creation_attempt(account["key"]), profiles)
@@ -55,10 +56,32 @@ class Profiles:
                         continue
                 except AppError:
                     pass
+                self.store.failed_creation(account["key"], getattr(exc, "kind", "uncertain"))
                 self.store.update(account["key"], status="Tạo profile chưa được xác nhận; kiểm tra GPM trước khi thử lại")
                 # No automatic replay of an ambiguous create operation.
                 raise
         return outcomes
+
+    def retry_missing_profiles(self, accounts, confirmed=False):
+        if not confirmed:
+            raise AppError("Cần xác nhận đối chiếu và thử tạo lại profile.")
+        self.gpm.ready()
+        profiles = self.gpm.profiles()
+        for account in accounts:
+            current = self.store.account(account["key"])
+            if current["profile_id"]:
+                continue
+            attempt = self.store.creation_attempt(current["key"])
+            if not attempt:
+                continue
+            recovered = self._reconcile(current, attempt, profiles)
+            if recovered:
+                self.store.link_created_profile(current["key"], recovered["id"], self._name(recovered))
+                continue
+            if any(self._name(p) == current["account_id"] for p in profiles):
+                raise AppError("GPM có profile trùng tên chưa xác định. Khôi phục liên kết trước; chưa tạo thêm.")
+            self.store.clear_creation_after_check(current["key"], attempt["token"])
+        return self.ensure_profiles(accounts)
 
     @staticmethod
     def _name(profile):

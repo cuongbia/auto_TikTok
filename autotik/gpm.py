@@ -14,7 +14,9 @@ from .cores import running_roots
 
 class GPMError(AppError):
     """A rejected/uncertain API operation; never exposes request credentials."""
-    pass
+    def __init__(self, message, kind="uncertain", core_version=""):
+        super().__init__(message)
+        self.kind, self.core_version = kind, core_version
 
 
 class GPM:
@@ -41,7 +43,7 @@ class GPM:
             detail = ""
             if isinstance(data, dict) and "object reference not set" in str(data.get("message", "")).lower():
                 detail = " GPM báo lỗi nội bộ: Object reference not set to an instance of an object."
-            raise GPMError(f"GPM từ chối {path.split('/')[0]}/{path.split('/')[1] if '/' in path else ''} (HTTP {response.status_code}, success=false)." + detail + " Kiểm tra đúng phiên GPM/Local API; không tự gửi lại thao tác tạo.")
+            raise GPMError(f"GPM từ chối {path.split('/')[0]}/{path.split('/')[1] if '/' in path else ''} (HTTP {response.status_code}, success=false)." + detail + " Kiểm tra đúng phiên GPM/Local API; không tự gửi lại thao tác tạo.", kind="rejected" if isinstance(data, dict) and data.get("success") is False else "uncertain")
         return data
 
     def check_target(self):
@@ -242,15 +244,26 @@ class GPM:
         data = self._call("GET", "profiles/" + self._id(profile_id)).get("data")
         return data if isinstance(data, dict) else {}
 
-    def create(self, name, proxy="", note=""):
+    def available_cores(self):
+        from .cores import api_versions
+        return api_versions(self.settings, self.detect())
+
+    def select_core(self):
+        versions = self.available_cores()
+        if not versions:
+            raise AppError("Chưa có Chrome core đã cài tương thích Local API GPM đang chạy.")
+        return random.choice(versions)
+
+    def create(self, name, proxy="", note="", core_version=None):
         self.check_target()
         if not name.strip():
             raise AppError("Tên profile không được trống.")
-        from .cores import installed_versions
-        versions = installed_versions(self.settings, self.detect())
+        versions = self.available_cores()
         if not versions:
             raise AppError("Chưa đọc được Chrome core đã cài. Chọn đúng đường dẫn GPM và tải ít nhất một Chrome core trong GPM.")
-        version = random.choice(versions)
+        if core_version is not None and core_version not in versions:
+            raise AppError("Chrome core đã chọn không còn tương thích Local API. Kiểm tra GPM trước khi tạo.")
+        version = core_version if core_version is not None else random.choice(versions)
         raw = parse_proxy(proxy, allow_empty=True).raw
         if self.detect() == "global":
             payload = dict(name=name, raw_proxy=raw, browser_type=1, browser_version=version,
@@ -266,7 +279,10 @@ class GPM:
                            is_random_screen=True, is_masked_webgl_data=True, is_masked_media_device=True)
         if note:
             payload["note"] = note
-        data = self._call("POST", "profiles/create", payload=payload).get("data")
+        try:
+            data = self._call("POST", "profiles/create", payload=payload).get("data")
+        except GPMError as exc:
+            raise GPMError(str(exc) + " Chrome core: " + version + ".", exc.kind, version) from None
         if isinstance(data, str) and data:
             data = {"id": data, "name": name}
         if isinstance(data, dict) and not data.get("id") and data.get("created_id"):

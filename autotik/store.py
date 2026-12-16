@@ -51,6 +51,9 @@ class Store:
             self.db.execute("ALTER TABLE accounts ADD COLUMN workflow TEXT DEFAULT 'full'")
         if "opened" not in {r[1] for r in self.db.execute('PRAGMA table_info(sessions)')}:
             self.db.execute("ALTER TABLE sessions ADD COLUMN opened REAL DEFAULT 0")
+        for name in ("core_version", "error_kind"):
+            if name not in {r[1] for r in self.db.execute('PRAGMA table_info(profile_creations)')}:
+                self.db.execute(f"ALTER TABLE profile_creations ADD COLUMN {name} TEXT DEFAULT ''")
         # A crash must never silently release browser/proxy ownership or retry a submitted post.
         self.db.execute("UPDATE jobs SET state='interrupted',updated=CURRENT_TIMESTAMP WHERE state IN ('queued','running')")
         self.db.execute("DELETE FROM media_claims WHERE state='reserved' AND job_id IN (SELECT id FROM jobs WHERE state='interrupted')")
@@ -101,7 +104,7 @@ class Store:
 
     def accounts(self):
         with self.guard:
-            rows = [dict(r) for r in self.db.execute("SELECT a.*,CASE WHEN c.state='submitted' THEN 1 ELSE 0 END AS creation_pending FROM accounts a LEFT JOIN profile_creations c ON c.account_key=a.key ORDER BY a.rowid")]
+            rows = [dict(r) for r in self.db.execute("SELECT a.*,CASE WHEN c.state!='linked' THEN 1 ELSE 0 END AS creation_pending FROM accounts a LEFT JOIN profile_creations c ON c.account_key=a.key ORDER BY a.rowid")]
         for r in rows:
             r.update(json.loads(self.vault.unseal(r.pop("secret"))))
             r["proxy"] = self.vault.unseal(r.pop("proxy_secret"))
@@ -191,13 +194,28 @@ class Store:
             row = self.db.execute("SELECT * FROM profile_creations WHERE account_key=?", (key,)).fetchone()
             return dict(row) if row else None
 
-    def begin_creation(self, key, token, endpoint, before_ids):
+    def begin_creation(self, key, token, endpoint, before_ids, core_version=""):
         with self.guard, self.db:
             try:
-                self.db.execute("INSERT INTO profile_creations(account_key,token,endpoint,before_ids,state) VALUES(?,?,?,?,?)",
-                                (key, token, endpoint, json.dumps(before_ids), "submitted"))
+                self.db.execute("INSERT INTO profile_creations(account_key,token,endpoint,before_ids,state,core_version) VALUES(?,?,?,?,?,?)",
+                                (key, token, endpoint, json.dumps(before_ids), "submitted", core_version))
             except sqlite3.IntegrityError:
                 raise AppError("Đã có lần tạo profile chưa xử lý. Khôi phục liên kết trước khi tạo lại.") from None
+
+    def failed_creation(self, key, kind):
+        with self.guard, self.db:
+            self.db.execute("UPDATE profile_creations SET state=?,error_kind=? WHERE account_key=? AND state!='linked'",
+                            ("rejected" if kind == "rejected" else "uncertain", kind, key))
+
+    def clear_creation_after_check(self, key, expected_token):
+        with self.guard, self.db:
+            current = self.db.execute("SELECT profile_id FROM accounts WHERE key=?", (key,)).fetchone()
+            if not current or current[0]:
+                raise AppError("Tài khoản đã thay đổi liên kết. Tải lại bảng trước khi thử lại.")
+            cursor = self.db.execute("DELETE FROM profile_creations WHERE account_key=? AND token=? AND state!='linked'", (key, expected_token))
+            if cursor.rowcount != 1:
+                raise AppError("Lần tạo profile đã thay đổi. Kiểm tra lại trước khi thử lại.")
+            self.db.execute("INSERT INTO events(account_key,message) VALUES(?,?)", (key, "Người dùng xác nhận thử tạo lại sau khi đối chiếu GPM không thấy profile tương ứng"))
 
     def link_created_profile(self, key, profile_id, name):
         with self.guard, self.db:

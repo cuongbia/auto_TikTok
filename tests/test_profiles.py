@@ -10,7 +10,7 @@ from autotik.store import Store
 from autotik.profiles import Profiles
 from autotik.gpm import GPM
 from autotik.engine import Engine, resources_for
-from autotik.cores import installed_versions
+from autotik.cores import installed_versions, api_versions, LEGACY_API_CATALOGS
 from autotik.security import SecretBox, seal_machine
 
 
@@ -20,6 +20,7 @@ class ProfileTests(unittest.TestCase):
         self.store = Store(Path(self.temp.name) / "test.db")
         self.gpm = MagicMock()
         self.gpm.profiles.return_value = []
+        self.gpm.select_core.return_value = "111.0.5563.50"
         self.service = Profiles(self.store, DEFAULT_SETTINGS, self.gpm)
         self.credentials = [parse_account("one|one@example.com|pass"), parse_account("two|two@hotmail.com|mailpass|tikpass")]
 
@@ -95,7 +96,7 @@ class ProfileTests(unittest.TestCase):
         self.assertTrue(self.store.account(account["key"])["proxy"].endswith("|https://rotate.example/token"))
 
     def test_error_after_create_recovers_new_id_without_second_post(self):
-        def create(name, proxy, note):
+        def create(name, proxy, note, core_version=None):
             self.gpm.profiles.return_value = [{"id": "new", "name": name, "note": note}]
             raise AppError("Object reference not set")
         self.gpm.create.side_effect = create
@@ -105,7 +106,7 @@ class ProfileTests(unittest.TestCase):
         self.gpm.create.assert_called_once()
 
     def test_legacy_null_note_can_reconcile_unique_new_id(self):
-        def create(name, proxy, note):
+        def create(name, proxy, note, core_version=None):
             self.gpm.profiles.return_value = [{"id": "new", "name": name, "note": None}]
             self.gpm.profile.return_value = {"note": None}
             raise AppError("error after database write")
@@ -132,7 +133,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(self.service.recovery_candidates(self.store.accounts())[0][1], [{"id": "old", "name": "one"}])
 
     def test_multiple_new_matches_remain_unlinked(self):
-        def create(name, proxy, note):
+        def create(name, proxy, note, core_version=None):
             self.gpm.profiles.return_value = [{"id": i, "name": name, "note": note} for i in ("x", "y")]
             raise AppError("ambiguous")
         self.gpm.create.side_effect = create
@@ -161,6 +162,41 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaises(AppError):
             self.service.delete(account)
         self.gpm.delete.assert_not_called()
+
+    def test_explicit_retry_checks_gpm_then_replaces_old_attempt(self):
+        self.store.import_accounts(self.credentials[:1])
+        account = self.store.accounts()[0]
+        self.store.begin_creation(account["key"], "old", DEFAULT_SETTINGS["gpm_url"], [], core_version="139.0.7258.139")
+        self.gpm.create.return_value = {"id": "new"}
+        self.service.retry_missing_profiles([account], confirmed=True)
+        attempt = self.store.creation_attempt(account["key"])
+        self.assertNotEqual(attempt["token"], "old")
+        self.assertEqual(attempt["core_version"], "111.0.5563.50")
+        self.assertEqual(attempt["state"], "linked")
+        self.gpm.create.assert_called_once()
+
+    def test_retry_without_confirmation_never_sends_create(self):
+        self.store.import_accounts(self.credentials[:1])
+        with self.assertRaises(AppError):
+            self.service.retry_missing_profiles(self.store.accounts())
+        self.gpm.create.assert_not_called()
+
+    def test_retry_with_existing_profile_recovers_instead_of_creating(self):
+        self.store.import_accounts(self.credentials[:1])
+        account = self.store.accounts()[0]
+        self.store.begin_creation(account["key"], "old", DEFAULT_SETTINGS["gpm_url"], [])
+        self.gpm.profiles.return_value = [{"id": "already-created", "name": "one", "note": "old"}]
+        self.service.retry_missing_profiles([account], confirmed=True)
+        self.gpm.create.assert_not_called()
+        self.assertEqual(self.store.account(account["key"])["profile_id"], "already-created")
+
+    def test_failed_core_version_is_persisted(self):
+        from autotik.gpm import GPMError
+        self.gpm.create.side_effect = GPMError("rejected", kind="rejected")
+        with self.assertRaises(AppError):
+            self.service.import_and_create(self.credentials[:1])
+        attempt = self.store.creation_attempt(self.store.accounts()[0]["key"])
+        self.assertEqual((attempt["core_version"], attempt["state"], attempt["error_kind"]), ("111.0.5563.50", "rejected", "rejected"))
 
     def test_manual_external_close_releases_locks(self):
         account = self.account()
@@ -213,6 +249,24 @@ class ProfileTests(unittest.TestCase):
 
 
 class CoreTests(unittest.TestCase):
+    def test_known_gpm_catalog_filters_disk_only_cores_and_maps_129(self):
+        digest = next(iter(LEGACY_API_CATALOGS))
+        with patch("autotik.cores.installation_digest", return_value=digest), patch("autotik.cores.installed_versions", return_value=["107.0.5304.8", "129.0.6668.59", "139.0.7258.139"]):
+            self.assertEqual(api_versions(DEFAULT_SETTINGS, "legacy"), ["107.0.5304.8", "129.0.6533.73"])
+
+    def test_catalog_rule_never_applies_to_a_different_gpm_binary(self):
+        with patch("autotik.cores.installation_digest", return_value="unknown-build"), patch("autotik.cores.installed_versions", return_value=["139.0.7258.139"]):
+            self.assertEqual(api_versions(DEFAULT_SETTINGS, "legacy"), ["139.0.7258.139"])
+
+    def test_explicit_incompatible_core_never_sends_create(self):
+        from test_core import Session
+        http = Session([])
+        gpm = GPM(dict(DEFAULT_SETTINGS, gpm_mode="legacy"), http)
+        with patch.object(gpm, "available_cores", return_value=["129.0.6533.73"]):
+            with self.assertRaises(AppError):
+                gpm.create("fixture", core_version="129.0.6668.59")
+        self.assertEqual(http.calls, [])
+
     def test_two_gpm_installations_do_not_launch_a_third_or_allow_mutation(self):
         with tempfile.TemporaryDirectory() as root:
             first, second = Path(root) / "main", Path(root) / "other"
@@ -233,7 +287,7 @@ class CoreTests(unittest.TestCase):
         for data in ({"created_id": "new"}, "new"):
             http = Session([Response({"success": True, "data": data})])
             gpm = GPM(dict(DEFAULT_SETTINGS, gpm_mode="legacy"), http)
-            with patch("autotik.cores.installed_versions", return_value=["111.0.0.0"]):
+            with patch("autotik.cores.installation_digest", return_value=None), patch("autotik.cores.installed_versions", return_value=["111.0.0.0"]):
                 self.assertEqual(gpm.create("test")["id"], "new")
 
     def test_failed_delete_is_only_accepted_after_confirming_absence(self):
@@ -269,7 +323,7 @@ class CoreTests(unittest.TestCase):
         for mode in ("legacy", "global"):
             http = Session([Response({"success": True, "data": {"id": "new"}})])
             gpm = GPM(dict(DEFAULT_SETTINGS, gpm_mode=mode, browser_version="999.0.0.0"), http)
-            with patch("autotik.cores.installed_versions", return_value=["111.0.0.0", "139.0.0.0"]), patch("autotik.gpm.random.choice", return_value="139.0.0.0"):
+            with patch("autotik.cores.installation_digest", return_value=None), patch("autotik.cores.installed_versions", return_value=["111.0.0.0", "139.0.0.0"]), patch("autotik.gpm.random.choice", return_value="139.0.0.0"):
                 gpm.create("name", "proxy:80:u:p|https://rotate.example/")
             self.assertEqual(http.calls[0][2]["json"]["browser_version"], "139.0.0.0")
             self.assertEqual(http.calls[0][2]["json"]["raw_proxy"], "proxy:80:u:p")

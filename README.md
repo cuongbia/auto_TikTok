@@ -1,6 +1,6 @@
 # auto_TikTok
 
-Phiên bản 0.3.1: sửa khôi phục ID khi GPM đã tạo nhưng phản hồi lỗi, xử lý xóa profile đã đóng và kiểm tra phiên GPM đang kết nối. Giao diện gồm Tài khoản, Quy trình, Nội dung đăng, Lịch sử và Cài đặt.
+Phiên bản 0.3.2: chọn Chrome core tương thích danh mục Local API, ánh xạ đúng mã core 129 của GPM cũ và đối chiếu/thử lại những dòng bị kẹt từ lần tạo lỗi. Giao diện gồm Tài khoản, Quy trình, Nội dung đăng, Lịch sử và Cài đặt.
 
 Repository: https://github.com/cuongbia/auto_TikTok
 
@@ -28,7 +28,7 @@ App kết nối Chrome GPM qua CDP, không cần tải Chromium của Playwright
    Đăng nhập bằng email ở trường thứ hai. Định dạng bốn trường dùng `mkhotmail` đọc thư và `mk` cuối cùng đăng nhập TikTok.
 
 4. Bấm **OK** để lưu và tạo profile GPM tương ứng. Nhập lại email đã có profile giữ liên kết hiện tại. Nếu tạo chưa rõ kết quả, kiểm tra GPM trước khi thử lại để tránh tạo trùng.
-5. Chrome core được chọn ngẫu nhiên từ các bản Chrome thực sự đã cài trong GPM, đọc từ phiên bản file trình duyệt. Cần chỉ đúng đường dẫn GPM trên máy chạy app. Không tìm thấy core thì app báo lỗi, không lấy phiên bản từ profile cũ.
+5. Chrome core được chọn ngẫu nhiên từ các bản đã cài và tương thích Local API. Cần chỉ đúng đường dẫn GPM. Bản GPM cũ đã kiểm chứng chỉ tạo được với 8 core trong số 13 core trên ổ đĩa; core Chrome 129.0.6668.59 cần gửi mã API 129.0.6533.73. Quy tắc này gắn với SHA-256 của đúng executable GPM đã thử, không áp lên mọi bản GPM. App không lấy phiên bản từ profile cũ.
 
 ## Quản lý từ bảng Tài khoản
 
@@ -45,6 +45,7 @@ Chuột phải trên một dòng hoặc nhóm được chọn để:
 
 - Chọn dòng rồi chuột phải **Khôi phục liên kết profile**. App tìm profile trùng tên ID quản lý trên GPM; hiển thị ID để xác nhận trước khi gắn. Nếu trùng nhiều profile, chọn đúng ID, app không tự đoán hoặc tự xóa các bản còn lại.
 - Nếu GPM chưa có profile tương ứng, chọn **Tạo profile còn thiếu**; không cần nhập lại mật khẩu. App giữ các profile đã gắn.
+- Với dòng có lần tạo chưa rõ kết quả, thao tác trên sẽ hỏi xác nhận đối chiếu/thử lại. App đọc danh sách GPM trước: gắn lại nếu tìm được đúng profile, chặn nếu còn kết quả trùng tên chưa rõ, chỉ tạo lại khi không tìm thấy profile tương ứng. Lần tạo mới lưu cả Chrome core đã gửi để chẩn đoán khi lỗi.
 - Khi tạo mới, app lưu dấu lần tạo và danh sách ID trước khi gửi request. Nếu GPM báo lỗi sau khi tạo, app đọc lại để tìm ID mới khớp tên, duy nhất và chưa gắn tài khoản khác. Note của GPM được dùng nếu phiên bản hỗ trợ. Không tự gửi lại POST khi chưa rõ kết quả.
 - Khi xóa, app chỉ bỏ tài khoản sau khi xác nhận ID không còn trong danh sách GPM. Profile đã đóng vẫn xóa được; lỗi đóng profile đang do app giữ sẽ chặn xóa để tránh bỏ sót phiên chạy.
 - Khi có nhiều phiên GPM từ các thư mục khác nhau và chưa xác định được đúng server, app chặn thay đổi profile và yêu cầu kiểm tra lại. Đường dẫn cài GPM không tự đổi server của cổng Local API.
