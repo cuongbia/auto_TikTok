@@ -1,0 +1,56 @@
+name: Windows release
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - autotik/__init__.py
+    tags:
+      - 'v*'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pyinstaller
+      - name: Stamp the public release repository
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          Path('autotik/release_config.py').write_text('DEFAULT_GITHUB_REPO = ' + repr(os.environ['GITHUB_REPOSITORY']) + '\n', encoding='utf-8')
+          import autotik
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as f:
+              f.write('RELEASE_TAG=v' + autotik.__version__ + '\n')
+      - name: Test core and updater (browser fixtures run locally)
+        run: python -m unittest discover -s tests -p test_core.py -v
+      - name: Test update and recovery
+        run: python -m unittest discover -s tests -p test_updates.py -v
+      - name: Build both executables
+        shell: cmd
+        run: Build.bat
+      - name: Package release and checksums
+        run: python tools/package_release.py
+      - name: Smoke-test Windows executable
+        run: python tools/verify_exe.py
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release version' }
+          $version = $tag.Substring(1)
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { throw 'Version already published; increment autotik.__version__' }
+          gh release create $tag "auto_TikTok-$version-windows.zip" SHA256SUMS --target $env:GITHUB_SHA --title "auto_TikTok $version" --generate-notes

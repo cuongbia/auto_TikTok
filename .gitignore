@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+data/
+scratch/
+build/
+dist/
+*.spec
+*.zip
+*.db
+*.db-wal
+*.db-shm
+vault.key
+*.part
+.update-*/
+SHA256SUMS

@@ -1,0 +1,42 @@
+{
+  "version": "0.2.0",
+  "tests_passed": 71,
+  "gpm_readonly_profile_count": 213,
+  "tiktok_live_actions": 0,
+  "global_live_verified": false,
+  "source_sha256": {
+    "main.py": "c7082d671a0df998782dd09c1015f75db62dd802bf5e31b3d053a6e83c1ae83b",
+    "update_helper.py": "60fbdc4dc27d5cc08f56b01c81c54aa93a2e9d0375ecbfa7a3d422248cf438b2",
+    "autotik/__init__.py": "fb94d7db6e05823954a3da3f94a2ecd61591b334cb1edabe536ac7ce4d84ac0b",
+    "autotik/engine.py": "37818e63a38ee9726e675de0abac2d5edd55e32533d3f689fa07058f94a95ef5",
+    "autotik/gpm.py": "5ad73de38ce33ff9a9c86d8174866731bd396cfc471261c5e3b521e513e99c56",
+    "autotik/mail.py": "dfe1a2a80aac9208dedba19d38d11e422cc59a09de665164a8f8808663cc74f4",
+    "autotik/media.py": "ce378e8beba38ed22a1580111f9786eb2fc72f813ec3341242f2ec79d61753dc",
+    "autotik/models.py": "777c1758e0eec5edf4fd7fd026ac2d32bea2a9d3689508508e009cc1b6b73b47",
+    "autotik/release_config.py": "075645097c2875dca824899e5a2af184f3b2b08a896ae377481ada703483e65c",
+    "autotik/security.py": "a9ed2229e0eb7a75ff495190bed1a59053b6a53b461d0b2e930c81ac5b51bb5e",
+    "autotik/store.py": "bc4a71964e181ce7e343275953d69f8cd74f9ff9b184e863b090d78aa65fd828",
+    "autotik/theme.py": "1bbfd9610579bcca739d1d17218d2bdc741dbf41735dbc8d3d8bcc7a1d134516",
+    "autotik/tiktok.py": "de190cece12c9416474b87a4eb10e8ad9a91b721bfed01f18548ab8480d6d5db",
+    "autotik/ui.py": "ff44721e490c801e63ec4a4e97e9fe44930d6ad9e109d04c7e1b91b6834b1c59",
+    "autotik/updater.py": "abfb35dbf501aae2c850521627d9e302b11001a633995c98625d93527cf1a7fc"
+  },
+  "repository": "cuongbia/auto_TikTok",
+  "installer_integration": [
+    {
+      "scenario": "install",
+      "state": "installed",
+      "resume": true,
+      "preserved_data": true,
+      "live_actions": 0
+    },
+    {
+      "scenario": "rollback",
+      "state": "rolled_back",
+      "resume": true,
+      "preserved_data": true,
+      "live_actions": 0
+    }
+  ],
+  "github_release_status": "pending"
+}

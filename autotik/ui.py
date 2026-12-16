@@ -1,0 +1,1000 @@
+from pathlib import Path
+import csv
+import json
+import re
+import threading
+import sys
+import tempfile
+import uuid
+import time
+
+from PySide6.QtCore import (Qt, Signal, QObject, QRunnable, QThreadPool, QAbstractTableModel,
+                            QModelIndex, QSize, QTimer, QUrl)
+from PySide6.QtGui import QPixmap, QIcon, QPalette, QColor
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QFrame, QHBoxLayout, QVBoxLayout,
+    QFormLayout, QLabel, QPushButton, QStackedWidget, QTableView, QAbstractItemView, QHeaderView,
+    QLineEdit, QPlainTextEdit, QSpinBox, QComboBox, QCheckBox, QFileDialog, QMessageBox, QDialog,
+    QDialogButtonBox, QGroupBox, QScrollArea, QInputDialog, QSplitter)
+
+from .engine import Engine, resources_for
+from .gpm import GPM
+from .models import AppError, parse_account, parse_proxy
+from .theme import stylesheet, SPACE, TOKENS
+from . import __version__
+from .updater import GitHubUpdates, repository, prepare_installer, launch_installer
+
+
+def label(text, role=None):
+    widget = QLabel(text)
+    widget.setWordWrap(True)
+    if role:
+        widget.setProperty("role", role)
+    return widget
+
+
+def button(text, callback, role=None, tooltip=None):
+    widget = QPushButton(text)
+    if role:
+        widget.setProperty("role", role)
+    widget.setCursor(Qt.PointingHandCursor)
+    widget.setToolTip(tooltip or text)
+    widget.clicked.connect(callback)
+    return widget
+
+
+class TaskSignals(QObject):
+    result = Signal(object)
+    error = Signal(str)
+    finished = Signal()
+
+
+class Task(QRunnable):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+        self.signals = TaskSignals()
+
+    def run(self):
+        try:
+            self.signals.result.emit(self.fn())
+        except Exception as exc:
+            message = str(exc) if isinstance(exc, AppError) else "Thao tác chưa hoàn tất. Kiểm tra cấu hình và trạng thái GPM trước khi thử lại."
+            self.signals.error.emit(message)
+        finally:
+            self.signals.finished.emit()
+
+
+class Bridge(QObject):
+    update = Signal(str, str)
+    finished = Signal()
+
+
+class AccountModel(QAbstractTableModel):
+    HEADERS = ["Chọn", "Avatar", "Profile", "ID nhập", "Email đăng nhập", "TikTok ID", "ID số",
+               "Follower", "Following", "Tổng tim", "Proxy", "Trạng thái", "Cập nhật"]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.rows, self.checked, self.avatars = [], set(), {}
+        self.network = QNetworkAccessManager(self)
+        self.requested = set()
+        self.query = ""
+        self.all_rows = []
+
+    def refresh(self, rows):
+        self.all_rows = rows
+        self.apply_filter(self.query)
+        existing = {r["key"] for r in rows}
+        self.checked.intersection_update(existing)
+        for row in rows:
+            url = row["info"].get("avatar")
+            if url and url not in self.requested and url.startswith("https://"):
+                self.requested.add(url)
+                request = QNetworkRequest(QUrl(url))
+                request.setTransferTimeout(12000)
+                reply = self.network.get(request)
+                reply.finished.connect(lambda r=reply, u=url: self.avatar_ready(r, u))
+
+    def avatar_ready(self, reply, url):
+        if reply.error() == reply.NetworkError.NoError:
+            pixmap = QPixmap()
+            if pixmap.loadFromData(reply.readAll()):
+                self.avatars[url] = QIcon(pixmap.scaled(32, 32, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                if self.rows:
+                    self.dataChanged.emit(self.index(0, 1), self.index(len(self.rows) - 1, 1), [Qt.DecorationRole])
+        reply.deleteLater()
+
+    def apply_filter(self, query):
+        self.query = query.lower()
+        self.beginResetModel()
+        self.rows = [r for r in self.all_rows if self.query in " ".join(str(r.get(k, "")) for k in
+                    ("account_id", "email", "profile_name", "status")).lower() or self.query in str(r["info"].get("username", "")).lower()]
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(self.HEADERS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole:
+            return self.HEADERS[section] if orientation == Qt.Horizontal else section + 1
+
+    def flags(self, index):
+        flags = super().flags(index)
+        return flags | Qt.ItemIsUserCheckable if index.column() == 0 else flags
+
+    def setData(self, index, value, role=Qt.EditRole):
+        if index.column() == 0 and role == Qt.CheckStateRole:
+            key = self.rows[index.row()]["key"]
+            self.checked.discard(key) if key in self.checked else self.checked.add(key)
+            self.dataChanged.emit(index, index, [Qt.CheckStateRole])
+            return True
+        return False
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        row, col = self.rows[index.row()], index.column()
+        info = row["info"]
+        if role == Qt.CheckStateRole and col == 0:
+            return Qt.Checked if row["key"] in self.checked else Qt.Unchecked
+        if role == Qt.DecorationRole and col == 1:
+            return self.avatars.get(info.get("avatar", ""))
+        if role == Qt.TextAlignmentRole and col in (7, 8, 9):
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        if role == Qt.ToolTipRole and col == 11:
+            return row["status"]
+        if role != Qt.DisplayRole:
+            return None
+        proxy = parse_proxy(row["proxy"], allow_empty=True)
+        values = ["", "" if info.get("avatar") else "--", row["profile_name"] or "Chưa gắn",
+                  row["account_id"], row["email"], info.get("username", "--"), info.get("user_id", "--"),
+                  info.get("followers", "--"), info.get("following", "--"), info.get("likes", "--"),
+                  proxy.endpoint if proxy.raw else "Chưa gán", row["status"], info.get("updated", "--")]
+        return str(values[col])
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, store):
+        super().__init__()
+        self.store, self.settings = store, store.settings()
+        self.engine = None
+        self.busy = False
+        self.tasks = set()
+        self.gpm_profiles = []
+        self.inputs = {}
+        self.available_release = None
+        self.update_pending = False
+        self.installing_update = False
+        self.downloaded_update = None
+        self.setWindowTitle("auto_TikTok")
+        self.resize(1450, 900)
+        self.setMinimumSize(1000, 680)
+        self.bridge = Bridge(self)
+        self.bridge.update.connect(self.task_update)
+        self.bridge.finished.connect(self.run_finished)
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.setSingleShot(True)
+        self.refresh_timer.timeout.connect(self.refresh)
+        root = QWidget()
+        root_layout = QHBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+        sidebar = QFrame()
+        sidebar.setProperty("role", "sidebar")
+        sidebar.setFixedWidth(205)
+        side = QVBoxLayout(sidebar)
+        side.setContentsMargins(12, 16, 12, 16)
+        side.addWidget(label("auto_TikTok", "brand"))
+        side.addWidget(label("QUẢN LÝ & TỰ ĐỘNG HÓA", "subtitle"))
+        side.addSpacing(24)
+        self.stack = QStackedWidget()
+        self.nav = []
+        pages = [("Tài khoản", self.accounts_page), ("Quy trình", self.workflow_page),
+                 ("Nội dung đăng", self.content_page), ("Profile và Proxy", self.profiles_page),
+                 ("Lịch sử", self.history_page), ("Cài đặt", self.settings_page)]
+        for index, (title, factory) in enumerate(pages):
+            nav = button(title, lambda checked=False, i=index: self.navigate(i), "nav")
+            nav.setCheckable(True)
+            self.nav.append(nav)
+            side.addWidget(nav)
+            page = QWidget()
+            layout = QVBoxLayout(page)
+            layout.setContentsMargins(24, 20, 24, 20)
+            layout.setSpacing(12)
+            layout.addWidget(label(title, "title"))
+            factory(layout)
+            if index in (1, 2, 5):
+                scroll = QScrollArea()
+                scroll.setWidgetResizable(True)
+                scroll.setWidget(page)
+                self.stack.addWidget(scroll)
+            else:
+                self.stack.addWidget(page)
+        side.addStretch()
+        side.addWidget(label("Dữ liệu lưu trên máy\nGPM v3 / Global v1", "subtitle"))
+        root_layout.addWidget(sidebar)
+        root_layout.addWidget(self.stack, 1)
+        self.setCentralWidget(root)
+        self.statusBar().showMessage("Sẵn sàng. Nhập tài khoản rồi gắn profile GPM.")
+        self.navigate(0)
+        self.refresh()
+        self.apply_theme()
+        self.update_timer = QTimer(self)
+        self.update_timer.timeout.connect(lambda: self.check_updates(silent=True))
+        self.update_timer.start(6 * 60 * 60 * 1000)
+        QTimer.singleShot(3000, lambda: self.check_updates(silent=True))
+
+    def navigate(self, index):
+        self.stack.setCurrentIndex(index)
+        for i, nav in enumerate(self.nav):
+            nav.setChecked(i == index)
+        if index == 4:
+            self.refresh_history()
+
+    def row(self, *widgets):
+        layout = QHBoxLayout()
+        for widget in widgets:
+            layout.addWidget(widget)
+        layout.addStretch()
+        return layout
+
+    def accounts_page(self, layout):
+        self.summary = label("", "subtitle")
+        layout.addWidget(self.summary)
+        layout.addLayout(self.row(button("Nhập tài khoản", self.import_accounts, "primary"),
+            button("Chọn tất cả", lambda: self.select_all(True)), button("Bỏ chọn", lambda: self.select_all(False)),
+            button("Gắn profile", self.bind_profile), button("Tạo profile", self.create_profiles),
+            button("Xuất dữ liệu", self.export_accounts)))
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Tìm ID, email, profile hoặc trạng thái...")
+        layout.addWidget(self.search)
+        self.model = AccountModel(self)
+        self.search.textChanged.connect(self.model.apply_filter)
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.setWordWrap(False)
+        self.table.setIconSize(QSize(32, 32))
+        self.table.verticalHeader().setDefaultSectionSize(44)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        for i, width in enumerate([50, 65, 150, 120, 210, 130, 150, 90, 90, 95, 145, 320, 190]):
+            self.table.setColumnWidth(i, width)
+        self.table.doubleClicked.connect(lambda _: self.account_details())
+        layout.addWidget(self.table, 1)
+        layout.addLayout(self.row(button("Đăng nhập tự động", lambda: self.start("login")),
+            button("Đăng nhập thủ công", lambda: self.start("manual")),
+            button("Lấy thông tin", lambda: self.start("info")),
+            button("Đóng profile đã chọn", self.close_profiles)))
+        self.mode = QComboBox()
+        for text, data in [("Toàn bộ quy trình", "full"), ("Chỉ xem & tương tác", "interact"), ("Chỉ đăng bài", "upload")]:
+            self.mode.addItem(text, data)
+        self.run_button = button("Chạy đã chọn", lambda: self.start(self.mode.currentData()), "primary")
+        self.pause_button = button("Tạm dừng", self.pause)
+        self.stop_button = button("Dừng", self.stop, "danger")
+        self.pause_button.setEnabled(False)
+        self.stop_button.setEnabled(False)
+        layout.addLayout(self.row(self.mode, self.run_button, self.pause_button, self.stop_button,
+            button("Thư mục riêng", self.account_folder)))
+
+    def form_group(self, title):
+        group = QGroupBox(title)
+        form = QFormLayout(group)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.setVerticalSpacing(12)
+        return group, form
+
+    def input(self, key, kind="line", options=None, minimum=0, maximum=100):
+        value = self.settings[key]
+        if kind == "spin":
+            widget = QSpinBox()
+            widget.setRange(minimum, maximum)
+            widget.setValue(value)
+        elif kind == "check":
+            widget = QCheckBox("Bật")
+            widget.setChecked(value)
+        elif kind == "text":
+            widget = QPlainTextEdit(value)
+            widget.setMinimumHeight(100)
+        elif kind == "combo":
+            widget = QComboBox()
+            for title, data in options:
+                widget.addItem(title, data)
+            widget.setCurrentIndex(max(0, widget.findData(value)))
+        else:
+            widget = QLineEdit(str(value))
+            if kind == "password":
+                widget.setEchoMode(QLineEdit.Password)
+        self.inputs[key] = (kind, widget)
+        return widget
+
+    def workflow_page(self, layout):
+        layout.addWidget(label("Mỗi profile chạy lần lượt: đăng nhập, xem và tương tác, đăng bài, cập nhật thông tin.", "subtitle"))
+        group, form = self.form_group("Xem và tương tác")
+        for title, key, kind, low, high in [
+            ("Số video tối thiểu", "watch_min", "spin", 1, 100), ("Số video tối đa", "watch_max", "spin", 1, 100),
+            ("Thời gian xem tối thiểu (giây)", "watch_seconds_min", "spin", 1, 600),
+            ("Thời gian xem tối đa (giây)", "watch_seconds_max", "spin", 1, 600),
+            ("Thả tim", "like_enabled", "check", 0, 0), ("Tỷ lệ tim (%)", "like_percent", "spin", 0, 100),
+            ("Bình luận", "comment_enabled", "check", 0, 0), ("Tỷ lệ bình luận (%)", "comment_percent", "spin", 0, 100),
+            ("Bình luận tối đa mỗi lượt", "comment_max", "spin", 0, 100)]:
+            form.addRow(title, self.input(key, kind, minimum=low, maximum=high))
+        form.addRow("Mẫu bình luận (mỗi dòng một câu)", self.input("comments", "text"))
+        layout.addWidget(group)
+        layout.addWidget(label("Proxy cùng IP:Port chạy lần lượt. Trước mỗi lượt đăng/tương tác: gọi link xoay, chờ ngẫu nhiên 5–10 giây rồi mở profile.", "subtitle"))
+        layout.addWidget(button("Lưu cấu hình", self.save_settings, "primary"), alignment=Qt.AlignLeft)
+        layout.addStretch()
+
+    def browse_field(self, key, file=False):
+        holder = QWidget()
+        row = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        field = self.input(key)
+        row.addWidget(field, 1)
+        def choose():
+            path = QFileDialog.getOpenFileName(self, "Chọn GPM", "", "GPM (*.exe)")[0] if file else QFileDialog.getExistingDirectory(self, "Chọn thư mục")
+            if path:
+                field.setText(path)
+        row.addWidget(button("Chọn...", choose))
+        return holder
+
+    def content_page(self, layout):
+        layout.addWidget(label("Mỗi tài khoản chọn ngẫu nhiên một video hoặc một bộ ảnh trong thư mục. Lịch sử theo nội dung file giúp tránh đăng lại.", "subtitle"))
+        group, form = self.form_group("Nội dung và caption")
+        form.addRow("Thư mục nội dung chung", self.browse_field("media_dir"))
+        form.addRow("Loại bài", self.input("media_kind", "combo", [("Video", "video"), ("Ảnh / bộ ảnh", "photo")]))
+        form.addRow("Số ảnh mỗi bài", self.input("photo_count", "spin", minimum=1, maximum=35))
+        form.addRow("Dùng cùng file giữa các tài khoản", self.input("allow_shared_media", "check"))
+        form.addRow("Nguồn caption", self.input("caption_mode", "combo", [("Nhập thủ công", "manual"), ("Ngẫu nhiên từ mẫu", "templates")]))
+        form.addRow("Caption thủ công", self.input("caption", "text"))
+        form.addRow("Caption mẫu (mỗi dòng một mẫu)", self.input("captions", "text"))
+        form.addRow("Hashtag", self.input("hashtags"))
+        layout.addWidget(group)
+        layout.addWidget(label("Biến trong mẫu: {id}, {username}, {filename}. Caption thủ công được giữ nguyên, chỉ nối thêm hashtag anh nhập.", "subtitle"))
+        layout.addLayout(self.row(button("Lưu cấu hình", self.save_settings, "primary"), button("Xem trước caption", self.preview_caption)))
+        layout.addStretch()
+
+    def profiles_page(self, layout):
+        layout.addWidget(label("Thao tác qua Local API. GPM chạy nền; link xoay chỉ nằm trong dữ liệu auto_TikTok.", "subtitle"))
+        layout.addLayout(self.row(button("Kiểm tra / mở GPM", self.check_gpm, "primary"),
+            button("Đồng bộ profile", self.sync_profiles), button("Đổi tên profile", self.rename_profile),
+            button("Xóa profile trên GPM", self.delete_profile, "danger")))
+        self.profile_list = QPlainTextEdit()
+        self.profile_list.setReadOnly(True)
+        self.profile_list.setPlaceholderText("Bấm Đồng bộ profile để xem danh sách từ GPM.")
+        layout.addWidget(self.profile_list, 1)
+        group, form = self.form_group("Kho proxy")
+        self.proxy_list = QPlainTextEdit()
+        self.proxy_list.setReadOnly(True)
+        self.proxy_list.setMaximumHeight(160)
+        form.addRow(self.proxy_list)
+        actions = QWidget()
+        actions.setLayout(self.row(button("Nhập proxy", self.import_proxies),
+                                   button("Gán cho tài khoản đã chọn", self.assign_proxies)))
+        form.addRow(actions)
+        layout.addWidget(group)
+        layout.addWidget(label("Định dạng: IP:Port:tk:mk|link xoay. GPM chỉ nhận phần trước dấu |. Chọn tài khoản ở trang Tài khoản trước khi gán.", "subtitle"))
+
+    def history_page(self, layout):
+        layout.addWidget(label("Lịch sử tác vụ và file đã giữ chỗ/gửi đăng. Kết quả chưa rõ được giữ lại để tránh đăng trùng.", "subtitle"))
+        layout.addLayout(self.row(button("Làm mới lịch sử", self.refresh_history),
+                                  button("Xử lý bài chưa rõ kết quả", self.resolve_media)))
+        self.history = QPlainTextEdit()
+        self.history.setReadOnly(True)
+        layout.addWidget(self.history, 1)
+
+    def settings_page(self, layout):
+        group, form = self.form_group("Cập nhật online")
+        self.version_label = label("Phiên bản hiện tại: " + __version__)
+        self.update_status = label("Chưa kiểm tra phiên bản mới", "subtitle")
+        form.addRow(self.version_label)
+        form.addRow("Repository GitHub", self.input("github_repo"))
+        form.addRow("GitHub token (chỉ dùng cho repo riêng tư)", self.input("github_token", "password"))
+        form.addRow("Tự kiểm tra khi mở app và mỗi 6 giờ", self.input("auto_check_updates", "check"))
+        form.addRow(self.update_status)
+        controls = QWidget()
+        self.update_button = button("Cập nhật và tiếp tục", self.install_update, "primary")
+        self.update_button.setEnabled(False)
+        controls.setLayout(self.row(button("Kiểm tra phiên bản", self.check_updates), self.update_button))
+        form.addRow(controls)
+        layout.addWidget(group)
+        group, form = self.form_group("GPM và chạy đồng thời")
+        form.addRow("Số luồng", self.input("threads", "spin", minimum=1, maximum=50))
+        form.addRow("Đường dẫn GPM", self.browse_field("gpm_path", True))
+        form.addRow("Local API", self.input("gpm_url"))
+        form.addRow("Loại GPM", self.input("gpm_mode", "combo", [("Tự nhận diện", "auto"), ("GPM cũ (v3)", "legacy"), ("GPM Global (v1)", "global")]))
+        form.addRow("Chrome core khi tạo profile", self.input("browser_version"))
+        layout.addWidget(group)
+        group, form = self.form_group("Email và giao diện")
+        form.addRow("API key 1Mail / Hotmail", self.input("mail_api_key", "password"))
+        form.addRow("Thời gian chờ OTP (giây)", self.input("otp_timeout", "spin", minimum=30, maximum=600))
+        form.addRow("Giao diện", self.input("theme", "combo", [("Tối", "dark"), ("Sáng", "light")]))
+        layout.addWidget(group)
+        layout.addWidget(label("Hotmail dùng API POST /api/hotmail/[apikey]. Nhập id|hotmail|mkhotmail|mk. Mail phải được admin nạp sẵn trên 1mailapi.com/mail.", "subtitle"))
+        layout.addWidget(label("Mật khẩu, API key và proxy được mã hóa. Khóa dùng Windows DPAPI khi khả dụng; nếu hệ thống không hỗ trợ thì bảo vệ bằng quyền truy cập Windows riêng.", "subtitle"))
+        layout.addLayout(self.row(button("Lưu cài đặt", self.save_settings, "primary"), button("Kiểm tra kết nối GPM", self.check_gpm)))
+        layout.addStretch()
+
+    def collect_settings(self):
+        result = dict(self.settings)
+        for key, (kind, widget) in self.inputs.items():
+            if kind == "spin":
+                value = widget.value()
+            elif kind == "check":
+                value = widget.isChecked()
+            elif kind == "combo":
+                value = widget.currentData()
+            elif kind == "text":
+                value = widget.toPlainText()
+            else:
+                value = widget.text().strip() if key != "caption" else widget.text()
+            result[key] = value
+        if result["watch_min"] > result["watch_max"] or result["watch_seconds_min"] > result["watch_seconds_max"]:
+            raise AppError("Giá trị tối thiểu không được lớn hơn tối đa.")
+        GPM(result)  # Validate URL before saving.
+        if result["github_repo"]:
+            result["github_repo"] = repository(result["github_repo"])
+        return result
+
+    def save_settings(self, checked=False, quiet=False):
+        try:
+            self.settings = self.collect_settings()
+            self.store.save_settings(self.settings)
+            self.apply_theme()
+            if not quiet:
+                self.statusBar().showMessage("Đã lưu cài đặt. Mở lại app vẫn giữ cấu hình.")
+            return True
+        except AppError as exc:
+            self.error(str(exc))
+            return False
+
+    def apply_theme(self):
+        app = QApplication.instance()
+        tokens = TOKENS[self.settings["theme"]]
+        palette = app.palette()
+        for role, token in [(QPalette.Window, "background"), (QPalette.WindowText, "text"), (QPalette.Base, "surface"),
+                            (QPalette.AlternateBase, "background"), (QPalette.Text, "text"), (QPalette.Button, "raised"),
+                            (QPalette.ButtonText, "text"), (QPalette.Highlight, "selected"), (QPalette.HighlightedText, "text")]:
+            palette.setColor(role, QColor(tokens[token]))
+        palette.setColor(QPalette.Disabled, QPalette.Text, QColor(tokens["muted"]))
+        palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(tokens["muted"]))
+        app.setPalette(palette)
+        app.setStyleSheet(stylesheet(self.settings["theme"]))
+
+    def refresh(self):
+        rows = self.store.accounts()
+        self.model.refresh(rows)
+        leases = self.store.leases()
+        self.summary.setText(f"{len(rows)} tài khoản  |  {self.settings['threads']} luồng tối đa  |  {len({r['owner'] for r in leases})} phiên đang giữ profile/proxy")
+        self.proxy_list.setPlainText("\n".join(f"{p.endpoint}  |  {'Có link xoay' if p.rotate_url else 'Chưa có link xoay'}" for p in self.store.proxies()))
+
+    def selected(self, required=True):
+        keys = self.model.checked.copy()
+        if not keys:
+            keys = {self.model.rows[i.row()]["key"] for i in self.table.selectionModel().selectedRows()}
+        rows = [r for r in self.store.accounts() if r["key"] in keys]
+        if required and not rows:
+            raise AppError("Chọn tài khoản bằng ô chọn hoặc chọn dòng trong bảng.")
+        return rows
+
+    def select_all(self, enabled):
+        keys = {r["key"] for r in self.model.rows}
+        self.model.checked.update(keys) if enabled else self.model.checked.difference_update(keys)
+        self.model.layoutChanged.emit()
+
+    def error(self, message):
+        QMessageBox.warning(self, "auto_TikTok", message)
+
+    def async_task(self, fn, result=None, mutate=False, error_handler=None):
+        if self.busy or (mutate and self.engine and self.engine.running):
+            self.error("Đang có thao tác. Đợi hoàn tất hoặc dừng lượt chạy trước.")
+            return
+        task = Task(fn)
+        self.tasks.add(task)
+        self.busy = True
+        self.statusBar().showMessage("Đang xử lý...")
+        task.signals.error.connect(error_handler or self.error)
+        if result:
+            task.signals.result.connect(result)
+        def done():
+            self.tasks.discard(task)
+            self.busy = False
+            self.refresh()
+            self.statusBar().showMessage("Thao tác đã kết thúc. Xem kết quả trên bảng.")
+        task.signals.finished.connect(done)
+        QThreadPool.globalInstance().start(task)
+
+    def import_accounts(self):
+        if self.engine and self.engine.running:
+            return self.error("Dừng lượt chạy trước khi nhập tài khoản.")
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Nhập tài khoản")
+        dialog.resize(730, 430)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(label("Mỗi dòng: id|mail|mk hoặc id|hotmail|mkhotmail|mk\nApp đăng nhập bằng trường email thứ hai, không dùng ID.", "subtitle"))
+        text = QPlainTextEdit()
+        layout.addWidget(text)
+        actions = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        actions.accepted.connect(dialog.accept)
+        actions.rejected.connect(dialog.reject)
+        layout.addWidget(actions)
+        if dialog.exec() == QDialog.Accepted:
+            try:
+                parsed = []
+                for number, line in enumerate(text.toPlainText().splitlines(), 1):
+                    if line.strip():
+                        try:
+                            parsed.append(parse_account(line))
+                        except AppError as exc:
+                            raise AppError(f"Dòng {number}: {exc}") from None
+                if not parsed:
+                    raise AppError("Chưa có tài khoản để nhập.")
+                self.store.import_accounts(parsed)
+                self.refresh()
+            except AppError as exc:
+                self.error(str(exc))
+        text.clear()
+
+    def check_gpm(self):
+        if not self.save_settings(quiet=True):
+            return
+        settings = dict(self.settings)
+        def check():
+            gpm = GPM(settings)
+            gpm.ready()
+            return gpm.detect()
+        self.async_task(check, lambda mode: QMessageBox.information(self, "Kết nối GPM", "Đã kết nối " + ("GPM Global v1" if mode == "global" else "GPM v3")))
+
+    def sync_profiles(self):
+        if not self.save_settings(quiet=True):
+            return
+        settings = dict(self.settings)
+        def sync():
+            gpm = GPM(settings)
+            gpm.ready()
+            return gpm.profiles()
+        def done(profiles):
+            self.gpm_profiles = profiles
+            self.profile_list.setPlainText("\n".join(f"{p.get('name') or p.get('profile_name') or p['id']}  |  {p['id']}" for p in profiles) or "GPM chưa có profile.")
+            by_id = {p["id"]: p for p in profiles}
+            for account in self.store.accounts():
+                if account["profile_id"] in by_id:
+                    p = by_id[account["profile_id"]]
+                    self.store.update(account["key"], profile_name=p.get("name") or p.get("profile_name") or p["id"])
+        self.async_task(sync, done)
+
+    def ensure_idle(self, accounts):
+        if self.busy or self.update_pending or (self.engine and self.engine.running):
+            raise AppError("Dừng lượt chạy/đợi thao tác trước khi thay đổi profile.")
+        locked = {r["resource"] for r in self.store.leases()}
+        if any(set(resources_for(a)) & locked for a in accounts if a["profile_id"]):
+            raise AppError("Profile/proxy đang được giữ. Đóng profile bằng app trước khi sửa hoặc xoay.")
+
+    def bind_profile(self):
+        try:
+            accounts = self.selected()
+            self.ensure_idle(accounts)
+            if len(accounts) != 1:
+                raise AppError("Chọn một tài khoản để gắn profile có sẵn.")
+            if not self.gpm_profiles:
+                self.sync_profiles()
+                raise AppError("Đang đọc danh sách GPM. Sau khi đồng bộ xong, bấm Gắn profile lại.")
+            names = [f"{p.get('name') or p.get('profile_name') or p['id']} | {p['id']}" for p in self.gpm_profiles]
+            item, ok = QInputDialog.getItem(self, "Gắn profile", "Profile GPM", names, 0, False)
+            if ok:
+                p = self.gpm_profiles[names.index(item)]
+                self.store.update(accounts[0]["key"], profile_id=p["id"], profile_name=p.get("name") or p.get("profile_name") or p["id"])
+                self.refresh()
+        except AppError as exc:
+            self.error(str(exc))
+
+    def create_profiles(self):
+        try:
+            accounts = self.selected()
+            self.ensure_idle(accounts)
+            if any(a["profile_id"] for a in accounts):
+                raise AppError("Chỉ chọn tài khoản chưa có profile để tạo mới.")
+            if not self.save_settings(quiet=True):
+                return
+            settings = dict(self.settings)
+            def create():
+                gpm = GPM(settings)
+                gpm.ready()
+                for a in accounts:
+                    p = gpm.create(a["account_id"], a["proxy"])
+                    self.store.update(a["key"], profile_id=p["id"], profile_name=a["account_id"], status="Đã tạo profile")
+            self.async_task(create, mutate=True)
+        except AppError as exc:
+            self.error(str(exc))
+
+    def rename_profile(self):
+        try:
+            accounts = self.selected()
+            self.ensure_idle(accounts)
+            if len(accounts) != 1 or not accounts[0]["profile_id"]:
+                raise AppError("Chọn một tài khoản đã gắn profile.")
+            name, ok = QInputDialog.getText(self, "Đổi tên profile", "Tên mới", text=accounts[0]["profile_name"])
+            if ok and name.strip():
+                account = accounts[0]
+                settings = self.collect_settings()
+                def rename():
+                    GPM(settings).update(account["profile_id"], name=name.strip())
+                    self.store.update(account["key"], profile_name=name.strip())
+                self.async_task(rename, mutate=True)
+        except AppError as exc:
+            self.error(str(exc))
+
+    def delete_profile(self):
+        try:
+            accounts = self.selected()
+            self.ensure_idle(accounts)
+            accounts = [a for a in accounts if a["profile_id"]]
+            if not accounts:
+                raise AppError("Không có profile để xóa.")
+            if QMessageBox.question(self, "Xóa profile GPM", f"Xóa vĩnh viễn {len(accounts)} profile trên GPM? Cookie và dữ liệu trình duyệt sẽ mất.",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            settings = self.collect_settings()
+            def remove():
+                for a in accounts:
+                    GPM(settings).delete(a["profile_id"])
+                    self.store.update(a["key"], profile_id="", profile_name="", status="Đã xóa profile GPM")
+            self.async_task(remove, mutate=True)
+        except AppError as exc:
+            self.error(str(exc))
+
+    def import_proxies(self):
+        text, ok = QInputDialog.getMultiLineText(self, "Nhập proxy", "Mỗi dòng: IP:Port:tk:mk|link xoay")
+        if ok:
+            try:
+                specs = [parse_proxy(line) for line in text.splitlines() if line.strip()]
+                if not specs:
+                    raise AppError("Danh sách proxy trống.")
+                self.store.add_proxies(specs)
+                self.refresh()
+            except AppError as exc:
+                self.error(str(exc))
+
+    def assign_proxies(self):
+        try:
+            accounts = self.selected()
+            self.ensure_idle(accounts)
+            specs = self.store.proxies()
+            if not specs:
+                raise AppError("Nhập proxy vào kho trước.")
+            choices = ["Gán lần lượt toàn bộ kho"] + [p.endpoint for p in specs]
+            choice, ok = QInputDialog.getItem(self, "Chọn proxy", "Áp dụng cho các tài khoản đã chọn", choices, 0, False)
+            if not ok:
+                return
+            if choices.index(choice) > 0:
+                specs = [specs[choices.index(choice) - 1]]
+            settings = self.collect_settings()
+            def assign():
+                gpm = GPM(settings)
+                for index, a in enumerate(accounts):
+                    spec = specs[index % len(specs)]
+                    value = spec.raw + ("|" + spec.rotate_url if spec.rotate_url else "")
+                    if a["profile_id"]:
+                        gpm.update(a["profile_id"], proxy=spec.raw)
+                        gpm.verify_proxy(a["profile_id"], spec.raw)
+                    self.store.update(a["key"], proxy=value, status="Đã gán proxy")
+            self.async_task(assign, mutate=True)
+        except AppError as exc:
+            self.error(str(exc))
+
+    def close_profiles(self):
+        try:
+            accounts = [a for a in self.selected() if a["profile_id"]]
+            if self.engine and self.engine.running:
+                raise AppError("Dừng lượt chạy trước khi đóng profile.")
+            settings = self.collect_settings()
+            def close():
+                gpm = GPM(settings)
+                for a in accounts:
+                    owners = {r["owner"] for r in self.store.leases() if r["resource"] == "profile:" + a["profile_id"]}
+                    gpm.close(a["profile_id"], cdp=self.store.session(a["profile_id"]))
+                    self.store.remove_session(a["profile_id"])
+                    for owner in owners:
+                        self.store.release(owner)
+                        self.store.job(owner, "closed", "Người dùng đã đóng profile qua app")
+                    self.store.update(a["key"], status="Đã đóng profile")
+            self.async_task(close, mutate=True)
+        except AppError as exc:
+            self.error(str(exc))
+
+    def start(self, mode):
+        try:
+            if self.busy or self.update_pending or (self.engine and self.engine.running):
+                raise AppError("Đang có tác vụ, đợi hoàn tất trước khi chạy lượt mới.")
+            accounts = self.selected()
+            if not self.save_settings(quiet=True):
+                return
+            if mode in ("full", "interact", "upload"):
+                for a in accounts:
+                    spec = parse_proxy(a["proxy"], allow_empty=True)
+                    if not spec.raw or not spec.rotate_url:
+                        raise AppError("Tài khoản được chọn còn thiếu proxy/link xoay. Gán proxy đầy đủ trước khi chạy.")
+            settings = dict(self.settings)
+            def ready():
+                return GPM(settings).ready()
+            def launch(_):
+                self.engine = Engine(self.store, settings, self.bridge.update.emit, self.bridge.finished.emit)
+                self.engine.start(accounts, mode)
+                self.pause_button.setEnabled(True)
+                self.stop_button.setEnabled(True)
+                self.run_button.setEnabled(False)
+                self.statusBar().showMessage("Đang chạy. Profile trùng proxy được xếp lần lượt.")
+            self.async_task(ready, launch)
+        except AppError as exc:
+            self.error(str(exc))
+
+    def task_update(self, key, text):
+        self.statusBar().showMessage(text)
+        if not self.refresh_timer.isActive():
+            self.refresh_timer.start(250)
+
+    def run_finished(self):
+        self.pause_button.setEnabled(False)
+        self.pause_button.setText("Tạm dừng")
+        self.stop_button.setEnabled(False)
+        self.run_button.setEnabled(True)
+        self.refresh()
+        self.statusBar().showMessage("Lượt chạy kết thúc. Profile cần xử lý thủ công vẫn được giữ proxy.")
+        if self.update_pending and self.downloaded_update:
+            QTimer.singleShot(100, self.finish_update)
+
+    def pause(self):
+        if self.engine:
+            if self.engine.control.paused.is_set():
+                self.engine.control.paused.clear()
+                self.pause_button.setText("Tạm dừng")
+            else:
+                self.engine.control.paused.set()
+                self.pause_button.setText("Tiếp tục")
+                self.statusBar().showMessage("Đang tạm dừng tại điểm an toàn; yêu cầu mạng đang gửi sẽ hoàn tất trước.")
+
+    def stop(self):
+        if self.engine:
+            self.engine.control.stopped.set()
+            self.statusBar().showMessage("Đang dừng tại điểm an toàn...")
+
+    def account_folder(self):
+        try:
+            accounts = self.selected()
+            self.ensure_idle(accounts)
+            path = QFileDialog.getExistingDirectory(self, "Thư mục riêng cho tài khoản đã chọn")
+            if path:
+                for a in accounts:
+                    self.store.update(a["key"], media_dir=path)
+                self.statusBar().showMessage("Đã lưu thư mục riêng cho tài khoản đã chọn.")
+        except AppError as exc:
+            self.error(str(exc))
+
+    def preview_caption(self):
+        try:
+            from .media import build_caption
+            accounts = self.selected(False)
+            account = accounts[0] if accounts else {"account_id": "id_mau", "info": {"username": "username_mau"}}
+            caption = build_caption(account, [Path("video_mau.mp4")], self.collect_settings())
+            QMessageBox.information(self, "Caption xem trước", caption or "(Caption trống)")
+        except AppError as exc:
+            self.error(str(exc))
+
+    def account_details(self):
+        try:
+            accounts = self.selected()
+            if len(accounts) != 1:
+                raise AppError("Chọn một tài khoản để xem chi tiết.")
+            a = accounts[0]
+            spec = parse_proxy(a["proxy"], allow_empty=True)
+            QMessageBox.information(self, "Thông tin tài khoản", "\n".join([
+                "ID nhập: " + a["account_id"], "Email đăng nhập: " + a["email"],
+                "Profile: " + (a["profile_name"] or "Chưa gắn"), "Proxy: " + (spec.endpoint if spec.raw else "Chưa gán"),
+                "Link xoay: " + ("Đã lưu riêng trong app" if spec.rotate_url else "Chưa có"),
+                "Thư mục riêng: " + (a["media_dir"] or "Dùng thư mục chung"),
+                "Trạng thái: " + a["status"]]))
+        except AppError as exc:
+            self.error(str(exc))
+
+    def export_accounts(self):
+        try:
+            accounts = self.selected()
+            pattern, ok = QInputDialog.getText(self, "Định dạng xuất", "Trường: tk, mk, mail, mkmail, id, uid, follower, following, tim, profile\nDùng | hoặc ký tự phân cách tùy chọn.", text="tk|mk")
+            if not ok:
+                return
+            fields = re.findall(r"[a-z]+", pattern)
+            allowed = {"tk", "mk", "mail", "mkmail", "id", "uid", "follower", "following", "tim", "profile"}
+            if not fields or set(fields) - allowed:
+                raise AppError("Định dạng có tên trường không hợp lệ.")
+            lines = []
+            for a in accounts:
+                info = a["info"]
+                data = dict(tk=a["account_id"], mk=a["password"], mail=a["email"], mkmail=a["mail_password"],
+                            id=info.get("username", ""), uid=info.get("user_id", ""), follower=info.get("followers", ""),
+                            following=info.get("following", ""), tim=info.get("likes", ""), profile=a["profile_name"])
+                lines.append(re.sub(r"[a-z]+", lambda m: str(data[m.group()]), pattern))
+            preview = QDialog(self)
+            preview.setWindowTitle("Xem trước dữ liệu xuất")
+            preview.resize(700, 400)
+            layout = QVBoxLayout(preview)
+            text = QPlainTextEdit("\n".join(lines[:10]))
+            text.setReadOnly(True)
+            layout.addWidget(label(f"{len(accounts)} tài khoản. Xem trước tối đa 10 dòng; file chứa các trường anh đã chọn.", "subtitle"))
+            layout.addWidget(text)
+            controls = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+            controls.accepted.connect(preview.accept)
+            controls.rejected.connect(preview.reject)
+            layout.addWidget(controls)
+            if preview.exec() == QDialog.Accepted:
+                path, _ = QFileDialog.getSaveFileName(self, "Lưu dữ liệu", "accounts.txt", "Text (*.txt);;CSV (*.csv)")
+                if path:
+                    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+                    self.statusBar().showMessage("Đã xuất dữ liệu.")
+            text.clear()
+        except (AppError, OSError) as exc:
+            self.error(str(exc) if isinstance(exc, AppError) else "Không ghi được file xuất.")
+
+    def refresh_history(self):
+        events = self.store.events()
+        media = self.store.media_history()
+        lines = ["TÁC VỤ"] + [f"{r['created']} UTC | {r['account_id'] or '--'} | {r['message']}" for r in events]
+        lines += ["", "NỘI DUNG"] + [f"{r['created']} UTC | {r['state']} | {Path(r['path']).name} | {r['caption']}" for r in media]
+        self.history.setPlainText("\n".join(lines))
+
+    def resolve_media(self):
+        try:
+            accounts = self.selected()
+            self.ensure_idle(accounts)
+            keys = {a["key"] for a in accounts}
+            claims = [r for r in self.store.media_history() if r["account_key"] in keys and r["state"] == "submitted"]
+            jobs = list(dict.fromkeys(r["job_id"] for r in claims))
+            if not jobs:
+                raise AppError("Các tài khoản đã chọn không có bài chờ xác minh.")
+            captions = [next(r["path"] for r in claims if r["job_id"] == job) + " | " + job[:8] for job in jobs]
+            selected, ok = QInputDialog.getItem(self, "Chọn bài cần kiểm tra", "Chỉ xử lý sau khi anh đã xem bài trên TikTok", captions, 0, False)
+            if not ok:
+                return
+            dialog = QMessageBox(self)
+            dialog.setWindowTitle("Kết quả kiểm tra thủ công")
+            dialog.setText("Anh đã kiểm tra kết quả thực tế của bài này trên TikTok?")
+            posted = dialog.addButton("Đã đăng thành công", QMessageBox.AcceptRole)
+            not_posted = dialog.addButton("Chưa đăng, cho phép chọn lại", QMessageBox.DestructiveRole)
+            dialog.addButton("Hủy", QMessageBox.RejectRole)
+            dialog.exec()
+            if dialog.clickedButton() in (posted, not_posted):
+                self.store.resolve_media(jobs[captions.index(selected)], dialog.clickedButton() == posted)
+                self.refresh_history()
+        except AppError as exc:
+            self.error(str(exc))
+
+    def closeEvent(self, event):
+        if self.installing_update:
+            event.accept()
+            return
+        if self.update_pending:
+            self.error("Đang chuẩn bị cập nhật. Đợi quá trình lưu tiến độ hoàn tất.")
+            event.ignore()
+            return
+        if self.busy or (self.engine and self.engine.running):
+            self.error("Đang có tác vụ. Bấm Dừng và đợi hoàn tất trước khi đóng app.")
+            event.ignore()
+            return
+        if not self.save_settings(quiet=True):
+            event.ignore()
+            return
+        event.accept()
+
+    def check_updates(self, checked=False, silent=False):
+        if self.busy or self.update_pending:
+            return
+        if silent and not self.settings["auto_check_updates"]:
+            return
+        try:
+            settings = self.collect_settings()
+            if not settings["github_repo"]:
+                if not silent:
+                    self.error("Chưa cấu hình repository GitHub. Nhập ten-tai-khoan/auto_TikTok trong Cài đặt.")
+                return
+            self.update_status.setText("Đang kiểm tra GitHub...")
+            def result(release):
+                self.available_release = release
+                self.update_button.setEnabled(bool(release))
+                if release:
+                    self.update_status.setText("Có bản cập nhật " + release.version)
+                    if QMessageBox.question(self, "Có bản cập nhật mới", f"auto_TikTok {release.version} đã có. Tải và cập nhật ngay?\nTiến trình đang chạy sẽ được lưu và tiếp tục sau cập nhật.",
+                                            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+                        QTimer.singleShot(100, self.install_update)
+                else:
+                    self.update_status.setText("Anh đang dùng phiên bản mới nhất: " + __version__)
+            self.async_task(lambda: GitHubUpdates(settings["github_repo"], settings["github_token"]).latest(), result,
+                            error_handler=lambda message: self.update_status.setText(message) if silent else self.error(message))
+        except AppError as exc:
+            if not silent:
+                self.error(str(exc))
+
+    def install_update(self):
+        if not self.available_release or self.busy or self.update_pending:
+            return
+        if not getattr(sys, "frozen", False):
+            return self.error("Cập nhật tự động dành cho bản EXE; bản mã nguồn dùng Git để cập nhật.")
+        if not self.save_settings(quiet=True):
+            return
+        release = self.available_release
+        settings = dict(self.settings)
+        target = Path(tempfile.mkdtemp(prefix="auto_TikTok_download_")) / release.asset["name"]
+        self.update_status.setText("Đang tải gói cập nhật; tác vụ hiện tại vẫn tiếp tục...")
+        def downloaded(path):
+            self.downloaded_update = (path, release)
+            self.update_pending = True
+            self.update_button.setEnabled(False)
+            self.update_status.setText("Đã xác minh SHA-256. Đang lưu tiến độ và chờ bước hiện tại hoàn tất...")
+            if self.engine and self.engine.running:
+                self.engine.prepare_update()
+            else:
+                QTimer.singleShot(100, self.finish_update)
+        self.async_task(lambda: GitHubUpdates(settings["github_repo"], settings["github_token"]).download(release, target), downloaded)
+
+    def finish_update(self):
+        if not self.downloaded_update or self.busy:
+            QTimer.singleShot(200, self.finish_update)
+            return
+        if self.engine and self.engine.running:
+            QTimer.singleShot(200, self.finish_update)
+            return
+        path, release = self.downloaded_update
+        run_id = self.engine.run_id if self.engine and self.engine.control.update_requested.is_set() else ""
+        try:
+            update_id = self.store.create_update(release.version, run_id)
+            helper, plan_file, plan = prepare_installer(path, release.checksum, release.version, self.store.path.parent, update_id)
+            launch_installer(helper, plan_file)
+            self.installing_update = True
+            self.close()
+        except (AppError, OSError) as exc:
+            self.update_pending = False
+            self.error(str(exc) if isinstance(exc, AppError) else "Không khởi động được bộ cập nhật. Bản hiện tại được giữ nguyên.")
+            if run_id:
+                self.resume_run(run_id)
+
+    def resume_run(self, run_id):
+        try:
+            self.engine = Engine(self.store, self.settings, self.bridge.update.emit, self.bridge.finished.emit)
+            self.engine.resume(run_id)
+            self.run_button.setEnabled(False)
+            self.stop_button.setEnabled(True)
+            self.pause_button.setEnabled(True)
+            self.pause_button.setText("Tiếp tục" if self.engine.control.paused.is_set() else "Tạm dừng")
+            self.statusBar().showMessage("Đã khôi phục lượt chạy sau cập nhật")
+        except AppError as exc:
+            self.error(str(exc))
+
+    def resume_after_update(self, update_id, nonce):
+        request = self.store.update_request(update_id)
+        if not request or request["state"] != "prepared":
+            return
+        directory = self.store.path.parent / "updates" / update_id
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "ready.json").write_text(json.dumps({"version": __version__, "nonce": nonce}), encoding="utf-8")
+        started = time.monotonic()
+        timer = QTimer(self)
+        def committed():
+            try:
+                receipt = json.loads((directory / "committed.json").read_text(encoding="utf-8"))
+                if receipt.get("nonce") != nonce or receipt.get("version") != __version__:
+                    return
+            except (OSError, ValueError):
+                if time.monotonic() - started > 60:
+                    timer.stop()
+                    self.error("Chưa xác nhận hoàn tất cập nhật. Tiến độ đã lưu; chưa tự chạy lại.")
+                return
+            timer.stop()
+            if self.store.consume_update(update_id):
+                if request["run_id"]:
+                    self.resume_run(request["run_id"])
+                self.update_status.setText("Đã khôi phục bản cũ do bản mới không mở được" if receipt.get("rollback") else "Đã cập nhật thành công " + __version__)
+        timer.timeout.connect(committed)
+        timer.start(300)

@@ -1,0 +1,225 @@
+"""Local GPM v3 and Global v1 adapters, based on the existing app's contracts."""
+from pathlib import Path
+import os
+import subprocess
+import time
+from urllib.parse import quote, urlsplit
+
+import requests
+
+from .models import AppError, parse_proxy
+
+
+class GPM:
+    def __init__(self, settings, session=None):
+        self.settings = settings
+        self.url = settings["gpm_url"].rstrip("/")
+        parsed = urlsplit(self.url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username:
+            raise AppError("Địa chỉ Local API GPM không hợp lệ.")
+        self.mode = settings.get("gpm_mode", "auto")
+        self.http = session or requests.Session()
+        self.http.trust_env = False
+
+    def _call(self, method, path, params=None, payload=None, timeout=25, mode=None):
+        mode = mode or self.detect()
+        version = "v1" if mode == "global" else "v3"
+        try:
+            response = self.http.request(method, self.url + "/api/" + version + "/" + path,
+                                         params=params, json=payload, timeout=(5, timeout), allow_redirects=False)
+            data = response.json()
+        except (requests.RequestException, ValueError):
+            raise AppError("GPM mất kết nối hoặc trả dữ liệu không hợp lệ. Kiểm tra GPM trước khi thử lại.") from None
+        if response.status_code != 200 or not isinstance(data, dict) or data.get("success") is not True:
+            raise AppError(f"GPM từ chối thao tác (HTTP {response.status_code}). Kiểm tra cấu hình và trạng thái profile.")
+        return data
+
+    def detect(self):
+        if self.mode in ("legacy", "global"):
+            return self.mode
+        for mode in ("legacy", "global"):
+            try:
+                response = self._call("GET", "groups", mode=mode, timeout=3)
+                data = response.get("data")
+                if ((mode == "legacy" and isinstance(data, list)) or
+                    (mode == "global" and isinstance(data, dict) and isinstance(data.get("data"), list))):
+                    self.mode = mode
+                    return mode
+            except AppError:
+                pass
+        raise AppError("Không nhận diện được GPM. Kiểm tra Local API, đường dẫn và cổng (19995 hoặc 9495).")
+
+    def ready(self):
+        try:
+            mode = self.detect()
+            self._call("GET", "groups", mode=mode, timeout=3)
+            return mode
+        except AppError:
+            self.launch()
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            try:
+                mode = self.detect()
+                self._call("GET", "groups", mode=mode, timeout=3)
+                return mode
+            except AppError:
+                time.sleep(1)
+        raise AppError("Đã mở GPM nhưng Local API chưa sẵn sàng. Kiểm tra đăng nhập GPM và cổng API.")
+
+    def launch(self):
+        path = Path(self.settings.get("gpm_path", ""))
+        names = {"gpmlogin.exe", "gpmloginglobal.exe", "gpm-login.exe", "gpm login.exe"}
+        if path.is_dir():
+            candidates = [f for f in path.glob("*.exe") if f.name.lower() in names]
+            path = candidates[0] if candidates else path
+        if not path.is_file() or path.name.lower() not in names:
+            raise AppError("Chọn file GPMLogin.exe/GPMLoginGlobal.exe trong Cài đặt.")
+        # A PyInstaller process must not lend its Qt/Python DLL search directory to GPM.
+        env = os.environ.copy()
+        for key in list(env):
+            if key.startswith(("_PYI_", "PYINSTALLER_")) or key in {
+                "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "PYTHONHOME", "PYTHONPATH"}:
+                env.pop(key, None)
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True) if os.name == "nt" else None
+        if kernel:
+            import ctypes.wintypes as wt
+            kernel.GetDllDirectoryW.argtypes = [wt.DWORD, wt.LPWSTR]
+            kernel.GetDllDirectoryW.restype = wt.DWORD
+            kernel.SetDllDirectoryW.argtypes = [wt.LPCWSTR]
+            kernel.SetDllDirectoryW.restype = wt.BOOL
+            buffer = ctypes.create_unicode_buffer(32768)
+            kernel.GetDllDirectoryW(len(buffer), buffer)
+            original = buffer.value
+            kernel.SetDllDirectoryW(None)
+        try:
+            subprocess.Popen([str(path.resolve())], cwd=str(path.parent.resolve()), env=env,
+                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        finally:
+            if kernel:
+                kernel.SetDllDirectoryW(original or None)
+
+    def profiles(self):
+        mode = self.detect()
+        results, seen = [], set()
+        for page in range(1, 10001):
+            result = self._call("GET", "profiles", params={"page": page, "per_page": 100, "sort": 0})
+            data = result.get("data")
+            if mode == "global":
+                if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                    raise AppError("GPM Global trả danh sách profile không hợp lệ.")
+                items, last = data["data"], int(data.get("last_page", 1))
+            else:
+                if not isinstance(data, list):
+                    raise AppError("GPM trả danh sách profile không hợp lệ.")
+                items = data
+                pagination = result.get("pagination") or {}
+                last = pagination.get("total_page") or pagination.get("last_page")
+            for item in items:
+                if not item.get("id") or str(item["id"]) in seen:
+                    raise AppError("GPM trả profile trùng trang hoặc thiếu ID.")
+                seen.add(str(item["id"]))
+                results.append(dict(item, id=str(item["id"])))
+            if not items or (last and page >= int(last)) or (not last and len(items) < 100):
+                return results
+        raise AppError("Danh sách GPM vượt giới hạn phân trang.")
+
+    @staticmethod
+    def _id(profile):
+        return quote(str(profile), safe="")
+
+    def start(self, profile, slot=0):
+        mode = self.detect()
+        if mode == "global":
+            params = {"window_pos": f"{(slot % 3) * 420},{(slot // 3) * 300}",
+                      "window_size": "900,720", "window_scale": 0.7, "remote_debugging_port": 0}
+        else:
+            params = {"win_pos": f"{(slot % 3) * 420},{(slot // 3) * 300}",
+                      "win_size": "900,720", "win_scale": 0.7}
+        data = self._call("GET", "profiles/start/" + self._id(profile), params=params, timeout=90).get("data") or {}
+        address = data.get("remote_debugging_address")
+        if not address and mode == "global":
+            try:
+                port = int(data["remote_debugging_port"])
+                if not 0 < port < 65536:
+                    raise ValueError()
+            except (KeyError, ValueError, TypeError):
+                raise AppError("GPM không trả cổng CDP hợp lệ; profile có thể đã mở, cần kiểm tra.") from None
+            host = urlsplit(self.url).hostname
+            address = f"{'[' + host + ']' if ':' in host else host}:{port}"
+        if not address:
+            raise AppError("GPM chưa trả địa chỉ CDP; profile có thể đã mở, cần kiểm tra.")
+        return address if address.startswith(("http://", "https://")) else "http://" + address
+
+    def close(self, profile, cdp=None):
+        action = "stop" if self.detect() == "global" else "close"
+        self._call("GET", f"profiles/{action}/" + self._id(profile))
+        if cdp:
+            # GPM can acknowledge a stop before Chrome has actually exited.
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                try:
+                    self.http.get(cdp.rstrip("/") + "/json/version", timeout=(1, 2), allow_redirects=False)
+                except requests.ConnectionError:
+                    return
+                except requests.RequestException:
+                    raise AppError("Không xác nhận được trình duyệt đã đóng. Khóa proxy tiếp tục được giữ.") from None
+                time.sleep(0.3)
+            raise AppError("Trình duyệt chưa đóng sau lệnh GPM. Khóa proxy tiếp tục được giữ.")
+
+    def update(self, profile, name=None, proxy=None):
+        payload = {}
+        if name is not None:
+            if not name.strip():
+                raise AppError("Tên profile không được trống.")
+            payload["name"] = name.strip()
+            if self.detect() == "legacy":
+                payload["profile_name"] = name.strip()
+        if proxy is not None:
+            payload["raw_proxy"] = parse_proxy(proxy, allow_empty=True).raw
+        self._call("POST", "profiles/update/" + self._id(profile), payload=payload)
+
+    def verify_proxy(self, profile, proxy):
+        desired = parse_proxy(proxy, allow_empty=True).raw
+        item = self._call("GET", "profiles/" + self._id(profile)).get("data")
+        if not isinstance(item, dict) or "raw_proxy" not in item:
+            # Older installations may not implement the detail endpoint: never pretend verified.
+            raise AppError("GPM chưa cung cấp raw_proxy để xác nhận. Kiểm tra API của phiên bản GPM này.")
+        actual = str(item["raw_proxy"] or "")
+        for scheme in ("http://", "https://"):
+            if actual.lower().startswith(scheme):
+                actual = actual[len(scheme):]
+        if parse_proxy(actual, allow_empty=True).raw != desired:
+            raise AppError("Proxy GPM không khớp app. Gán lại proxy trước khi chạy.")
+
+    def create(self, name, proxy=""):
+        if not name.strip():
+            raise AppError("Tên profile không được trống.")
+        version = self.settings.get("browser_version", "").strip()
+        if not version:
+            for p in self.profiles():
+                browser = p.get("browser") or {}
+                version = p.get("browser_version") or browser.get("version") or ""
+                if version:
+                    break
+        if not version:
+            raise AppError("Nhập phiên bản Chrome core đã cài trong GPM ở Cài đặt trước khi tạo profile.")
+        raw = parse_proxy(proxy, allow_empty=True).raw
+        if self.detect() == "global":
+            payload = dict(name=name, raw_proxy=raw, browser_type=1, browser_version=version,
+                           os_type=1, webrtc_mode=1 if raw else 4, canvas_mode=1,
+                           client_rect_mode=1, webgl_image_mode=1, webgl_metadata_mode=1,
+                           audio_mode=1, font_mode=1, timezone_base_on_ip=True, is_language_base_on_ip=True)
+        else:
+            payload = dict(profile_name=name, group_name="All", raw_proxy=raw,
+                           browser_core="chromium", browser_name="Chrome", browser_version=version,
+                           is_random_browser_version=False, os="Windows 11", is_masked_webrtc=True,
+                           is_noise_canvas=True, is_noise_webgl=True)
+        data = self._call("POST", "profiles/create", payload=payload).get("data")
+        if not isinstance(data, dict) or not data.get("id"):
+            raise AppError("GPM chưa xác nhận ID mới. Kiểm tra danh sách trước khi tạo lại.")
+        return dict(data, id=str(data["id"]))
+
+    def delete(self, profile):
+        self._call("GET", "profiles/delete/" + self._id(profile),
+                   params={"mode": "hard" if self.detect() == "global" else 2})

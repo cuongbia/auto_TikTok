@@ -1,0 +1,67 @@
+import hashlib
+from pathlib import Path
+import random
+
+from .models import AppError
+
+VIDEO_EXTS = {".mp4", ".mov", ".webm", ".m4v"}
+PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+
+
+def build_caption(account, files, settings):
+    if settings["caption_mode"] == "templates":
+        lines = [s.strip() for s in settings["captions"].splitlines() if s.strip()]
+        if not lines:
+            raise AppError("Danh sách caption mẫu đang trống.")
+        caption = random.choice(lines)
+    else:
+        caption = settings["caption"]
+    for token, value in {"{id}": account["account_id"], "{filename}": files[0].stem,
+                         "{username}": account.get("info", {}).get("username", "")}.items():
+        caption = caption.replace(token, str(value))
+    tags = list(dict.fromkeys("#" + s.lstrip("#") for s in settings["hashtags"].replace(",", " ").split() if s.lstrip("#")))
+    text = " ".join(x for x in [caption.strip(), " ".join(tags)] if x)
+    if len(text) > 2200:
+        raise AppError("Caption và hashtag vượt 2200 ký tự. Rút ngắn nội dung trước khi đăng.")
+    return text
+
+
+def digest_file(path, check=lambda: None):
+    h = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            check()
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def reserve_media(store, account, settings, job_id, check=lambda: None):
+    location = account.get("media_dir") or settings["media_dir"]
+    if not location or not Path(location).is_dir():
+        raise AppError("Chưa chọn thư mục nội dung hợp lệ.")
+    root = Path(location)
+    ext = VIDEO_EXTS if settings["media_kind"] == "video" else PHOTO_EXTS
+    files = [f for f in root.iterdir() if f.is_file() and f.suffix.lower() in ext and f.stat().st_size > 0]
+    random.shuffle(files)
+    if not files:
+        raise AppError("Thư mục không có nội dung hợp lệ cho loại bài đã chọn.")
+    count = 1 if settings["media_kind"] == "video" else settings["photo_count"]
+    chosen = []
+    try:
+        for file in files:
+            check()
+            digest = digest_file(file, check)
+            # Captions for the whole photo set are unified after reservation.
+            if store.claim_media(digest, account["key"], job_id, str(file.resolve()), "", settings["allow_shared_media"]):
+                chosen.append(file)
+            if len(chosen) == count:
+                break
+        if len(chosen) < count:
+            raise AppError("Không đủ nội dung chưa đăng/chưa giữ chỗ. Kiểm tra lịch sử hoặc bổ sung file.")
+        caption = build_caption(account, chosen, settings)
+        with store.guard, store.db:
+            store.db.execute("UPDATE media_claims SET caption=? WHERE job_id=?", (caption, job_id))
+        return chosen, caption
+    except Exception:
+        store.release_unsubmitted(job_id)
+        raise
