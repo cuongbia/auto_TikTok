@@ -85,6 +85,21 @@ class AccountUITests(unittest.TestCase):
         self.window.set_workflow({rows[1]["key"]}, "upload")
         self.assertEqual([a["workflow"] for a in self.store.accounts()], ["full", "upload", "full"])
 
+    def test_uncertain_creation_has_recovery_label(self):
+        account = self.store.accounts()[0]
+        self.store.update(account["key"], profile_id="")
+        self.store.begin_creation(account["key"], "attempt", "http://localhost:19995", [])
+        self.window.refresh()
+        self.assertEqual(self.window.model.index(0, 14).data(), "Cần khôi phục")
+
+    def test_context_recovery_targets_only_clicked_row(self):
+        rows = self.store.accounts()
+        self.window.model.checked.add(rows[0]["key"])
+        self.window.recover_profiles = MagicMock()
+        menu = self.menu(2)
+        next(a for a in menu.actions() if a.text() == "Khôi phục liên kết profile").trigger()
+        self.assertEqual([a["key"] for a in self.window.recover_profiles.call_args.args[0]], [rows[2]["key"]])
+
 
 if __name__ == "__main__":
     unittest.main()

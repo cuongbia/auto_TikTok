@@ -198,6 +198,7 @@ class Engine:
             self.control.boundary()
             spec = parse_proxy(account["proxy"], allow_empty=True)
             gpm.detect()
+            gpm.check_target()
             if spec.raw:
                 gpm.verify_proxy(account["profile_id"], spec.raw)
             has_actions = (mode in ("interact", "full") and "interact" not in done) or (mode in ("upload", "full") and "upload" not in done)

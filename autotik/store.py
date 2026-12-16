@@ -39,6 +39,9 @@ class Store:
                 PRIMARY KEY(digest,account_key));
             CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, mode TEXT, secret TEXT, state TEXT, paused INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS update_requests(id TEXT PRIMARY KEY, run_id TEXT, version TEXT, state TEXT);
+            CREATE TABLE IF NOT EXISTS profile_creations(account_key TEXT PRIMARY KEY,
+                token TEXT NOT NULL, endpoint TEXT NOT NULL, before_ids TEXT NOT NULL,
+                state TEXT NOT NULL, profile_id TEXT DEFAULT '');
         """)
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(jobs)')}
         for name, declaration in (("run_id", "TEXT DEFAULT ''"), ("checkpoint", "TEXT DEFAULT ''")):
@@ -98,7 +101,7 @@ class Store:
 
     def accounts(self):
         with self.guard:
-            rows = [dict(r) for r in self.db.execute("SELECT * FROM accounts ORDER BY rowid")]
+            rows = [dict(r) for r in self.db.execute("SELECT a.*,CASE WHEN c.state='submitted' THEN 1 ELSE 0 END AS creation_pending FROM accounts a LEFT JOIN profile_creations c ON c.account_key=a.key ORDER BY a.rowid")]
         for r in rows:
             r.update(json.loads(self.vault.unseal(r.pop("secret"))))
             r["proxy"] = self.vault.unseal(r.pop("proxy_secret"))
@@ -180,7 +183,34 @@ class Store:
 
     def delete_account(self, key):
         with self.guard, self.db:
+            self.db.execute("DELETE FROM profile_creations WHERE account_key=?", (key,))
             self.db.execute("DELETE FROM accounts WHERE key=?", (key,))
+
+    def creation_attempt(self, key):
+        with self.guard:
+            row = self.db.execute("SELECT * FROM profile_creations WHERE account_key=?", (key,)).fetchone()
+            return dict(row) if row else None
+
+    def begin_creation(self, key, token, endpoint, before_ids):
+        with self.guard, self.db:
+            try:
+                self.db.execute("INSERT INTO profile_creations(account_key,token,endpoint,before_ids,state) VALUES(?,?,?,?,?)",
+                                (key, token, endpoint, json.dumps(before_ids), "submitted"))
+            except sqlite3.IntegrityError:
+                raise AppError("Đã có lần tạo profile chưa xử lý. Khôi phục liên kết trước khi tạo lại.") from None
+
+    def link_created_profile(self, key, profile_id, name):
+        with self.guard, self.db:
+            current = self.db.execute("SELECT profile_id FROM accounts WHERE key=?", (key,)).fetchone()
+            if not current or (current[0] and current[0] != str(profile_id)):
+                raise AppError("Liên kết tài khoản đã thay đổi; tải lại bảng trước khi khôi phục.")
+            try:
+                self.db.execute("UPDATE accounts SET profile_id=?,profile_name=?,status=? WHERE key=? AND profile_id=''",
+                                (str(profile_id), name, "Đã liên kết profile GPM", key))
+                self.db.execute("UPDATE profile_creations SET state='linked',profile_id=? WHERE account_key=?",
+                                (str(profile_id), key))
+            except sqlite3.IntegrityError:
+                raise AppError("Profile này đã gắn với tài khoản khác.") from None
 
     def remove_session(self, profile_id):
         with self.guard, self.db:

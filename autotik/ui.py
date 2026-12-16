@@ -184,7 +184,7 @@ class AccountModel(QAbstractTableModel):
                   info.get("followers", "--"), info.get("following", "--"), info.get("likes", "--"),
                   proxy.endpoint if proxy.raw else "Chưa gán", row["status"], info.get("updated", "--"),
                   WORKFLOWS.get(row.get("workflow"), WORKFLOWS["full"]),
-                  "Chưa tạo" if not row["profile_id"] else "Đang chạy" if row["profile_id"] in self.busy_profiles
+                  ("Cần khôi phục" if row.get("creation_pending") or "chưa được xác nhận" in row["status"] else "Chưa tạo") if not row["profile_id"] else "Đang chạy" if row["profile_id"] in self.busy_profiles
                   else "Đóng" if row["profile_id"] in self.open_profiles else "Mở"]
         return str(values[col])
 
@@ -673,10 +673,9 @@ class MainWindow(QMainWindow):
             accounts = accounts if accounts is not None else self.selected()
             if self.busy or self.update_pending or (self.engine and self.engine.running):
                 raise AppError("Dừng tác vụ trước khi xóa profile.")
-            accounts = [a for a in accounts if a["profile_id"]]
             if not accounts:
                 raise AppError("Không có profile để xóa.")
-            if QMessageBox.question(self, "Xóa profile GPM", f"Xóa vĩnh viễn {len(accounts)} profile trên GPM? Cookie và dữ liệu trình duyệt sẽ mất.",
+            if QMessageBox.question(self, "Xóa profile GPM", f"Xóa {len(accounts)} tài khoản đã chọn và profile đã liên kết trên GPM? Cookie và dữ liệu trình duyệt sẽ mất.\nTài khoản có lần tạo chưa rõ kết quả sẽ được giữ lại để khôi phục liên kết.",
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
             settings = self.collect_settings()
@@ -952,6 +951,8 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         self.last_context_menu = menu
         menu.addAction("Thêm / đổi proxy", lambda: self.edit_proxy(self.menu_accounts(keys)))
+        menu.addAction("Khôi phục liên kết profile", lambda: self.recover_profiles(self.menu_accounts(keys)))
+        menu.addAction("Tạo profile còn thiếu", lambda: self.create_missing_profiles(self.menu_accounts(keys)))
         menu.addAction("Xóa profile khỏi GPM và app", lambda: self.delete_profile(self.menu_accounts(keys)))
         workflows = menu.addMenu("Chọn quy trình chạy")
         for mode, title in WORKFLOWS.items():
@@ -965,6 +966,45 @@ class MainWindow(QMainWindow):
         menu.addAction("Lấy thông tin", lambda: self.start("info", self.menu_accounts(keys)))
         menu.addAction("Đăng nhập tự động", lambda: self.start("login", self.menu_accounts(keys)))
         menu.exec(self.table.viewport().mapToGlobal(position))
+
+    def create_missing_profiles(self, accounts):
+        try:
+            self.ensure_idle(accounts)
+            settings = self.collect_settings()
+            self.async_task(lambda: Profiles(self.store, settings).ensure_profiles(accounts), mutate=True)
+        except AppError as exc:
+            self.error(str(exc))
+
+    def recover_profiles(self, accounts):
+        try:
+            self.ensure_idle(accounts)
+            settings = self.collect_settings()
+            def proposed(results):
+                links, missing = [], []
+                for account, candidates in results:
+                    if not candidates:
+                        missing.append(account["account_id"])
+                        continue
+                    labels = [p["name"] + " | " + p["id"] for p in candidates]
+                    if len(candidates) > 1:
+                        item, ok = QInputDialog.getItem(self, "Chọn profile cần khôi phục", account["account_id"], labels, 0, False)
+                        if not ok:
+                            continue
+                        profile = candidates[labels.index(item)]
+                    else:
+                        profile = candidates[0]
+                    links.append((account, profile))
+                if links:
+                    preview = "\n".join(a["account_id"] + " → " + p["id"] for a, p in links)
+                    if QMessageBox.question(self, "Khôi phục liên kết", "Gắn lại các profile đã có trên GPM? Không tạo profile mới.\n\n" + preview,
+                                            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+                        for account, profile in links:
+                            self.store.link_created_profile(account["key"], profile["id"], profile["name"])
+                if missing:
+                    QMessageBox.information(self, "Chưa tìm thấy profile", "Local API hiện tại không có profile trùng tên:\n" + "\n".join(missing) + "\nKiểm tra đúng phiên GPM/cổng API. App không tạo thêm và không xóa dữ liệu.")
+            self.async_task(lambda: Profiles(self.store, settings).recovery_candidates(accounts), proposed)
+        except AppError as exc:
+            self.error(str(exc))
 
     def set_workflow(self, keys, mode):
         try:

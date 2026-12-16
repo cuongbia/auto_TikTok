@@ -1,6 +1,6 @@
 # auto_TikTok
 
-Phiên bản 0.3.0: nhập tài khoản kèm tạo profile, nút Mở/Đóng từng dòng và menu chuột phải. Giao diện gồm Tài khoản, Quy trình, Nội dung đăng, Lịch sử và Cài đặt.
+Phiên bản 0.3.1: sửa khôi phục ID khi GPM đã tạo nhưng phản hồi lỗi, xử lý xóa profile đã đóng và kiểm tra phiên GPM đang kết nối. Giao diện gồm Tài khoản, Quy trình, Nội dung đăng, Lịch sử và Cài đặt.
 
 Repository: https://github.com/cuongbia/auto_TikTok
 
@@ -40,6 +40,14 @@ Chuột phải trên một dòng hoặc nhóm được chọn để:
 - Xóa profile vĩnh viễn khỏi **cả GPM và app** sau khi xác nhận. Nếu GPM xóa thất bại, app giữ tài khoản.
 - Chọn quy trình: toàn bộ, tương tác hoặc đăng bài; chạy quy trình đã chọn.
 - Mở profile, lấy thông tin hoặc đăng nhập tự động.
+
+### Sửa các dòng bị kẹt từ bản cũ
+
+- Chọn dòng rồi chuột phải **Khôi phục liên kết profile**. App tìm profile trùng tên ID quản lý trên GPM; hiển thị ID để xác nhận trước khi gắn. Nếu trùng nhiều profile, chọn đúng ID, app không tự đoán hoặc tự xóa các bản còn lại.
+- Nếu GPM chưa có profile tương ứng, chọn **Tạo profile còn thiếu**; không cần nhập lại mật khẩu. App giữ các profile đã gắn.
+- Khi tạo mới, app lưu dấu lần tạo và danh sách ID trước khi gửi request. Nếu GPM báo lỗi sau khi tạo, app đọc lại để tìm ID mới khớp tên, duy nhất và chưa gắn tài khoản khác. Note của GPM được dùng nếu phiên bản hỗ trợ. Không tự gửi lại POST khi chưa rõ kết quả.
+- Khi xóa, app chỉ bỏ tài khoản sau khi xác nhận ID không còn trong danh sách GPM. Profile đã đóng vẫn xóa được; lỗi đóng profile đang do app giữ sẽ chặn xóa để tránh bỏ sót phiên chạy.
+- Khi có nhiều phiên GPM từ các thư mục khác nhau và chưa xác định được đúng server, app chặn thay đổi profile và yêu cầu kiểm tra lại. Đường dẫn cài GPM không tự đổi server của cổng Local API.
 
 Chuột phải vào dòng đã đánh dấu áp dụng cho nhóm đánh dấu; nhấp vào dòng riêng chưa chọn chỉ áp dụng cho dòng đó. Nút Mở/Đóng luôn áp dụng cho chính dòng chứa nút.
 
@@ -81,4 +89,4 @@ python tools/verify_ui.py
 python tools/verify_exe.py
 ```
 
-Kiểm tra trình duyệt dùng nội dung mô phỏng. GPM cũ đã được đọc danh sách profile và core thực tế. Thao tác tạo/xóa/sửa profile kiểm tra bằng mô phỏng, không thay đổi profile thật để thử nghiệm. GPM Global và đăng nhập/tương tác/đăng bài TikTok thật vẫn cần kiểm chứng trên tài khoản sử dụng.
+Kiểm tra trình duyệt dùng nội dung mô phỏng. GPM cũ đã được kiểm tra tạo/xóa profile kiểm thử riêng: giả lập mất phản hồi sau khi GPM tạo thành công, khôi phục đúng ID mà không tạo lại, rồi xóa ở cả GPM/app. Profile kiểm thử được dọn và số profile trở lại như ban đầu. GPM Global và đăng nhập/tương tác/đăng bài TikTok thật vẫn cần kiểm chứng trên tài khoản sử dụng.

@@ -19,6 +19,7 @@ class ProfileTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.temp.name) / "test.db")
         self.gpm = MagicMock()
+        self.gpm.profiles.return_value = []
         self.service = Profiles(self.store, DEFAULT_SETTINGS, self.gpm)
         self.credentials = [parse_account("one|one@example.com|pass"), parse_account("two|two@hotmail.com|mailpass|tikpass")]
 
@@ -93,6 +94,74 @@ class ProfileTests(unittest.TestCase):
         self.gpm.update.assert_called_once_with("p1", proxy="proxy:8080:user:pass")
         self.assertTrue(self.store.account(account["key"])["proxy"].endswith("|https://rotate.example/token"))
 
+    def test_error_after_create_recovers_new_id_without_second_post(self):
+        def create(name, proxy, note):
+            self.gpm.profiles.return_value = [{"id": "new", "name": name, "note": note}]
+            raise AppError("Object reference not set")
+        self.gpm.create.side_effect = create
+        result = self.service.import_and_create(self.credentials[:1])
+        self.assertEqual(result[0][1], "recovered")
+        self.assertEqual(self.store.accounts()[0]["profile_id"], "new")
+        self.gpm.create.assert_called_once()
+
+    def test_legacy_null_note_can_reconcile_unique_new_id(self):
+        def create(name, proxy, note):
+            self.gpm.profiles.return_value = [{"id": "new", "name": name, "note": None}]
+            self.gpm.profile.return_value = {"note": None}
+            raise AppError("error after database write")
+        self.gpm.create.side_effect = create
+        self.service.import_and_create(self.credentials[:1])
+        self.assertEqual(self.store.accounts()[0]["profile_id"], "new")
+
+    def test_uncertain_creation_survives_restart_and_is_not_replayed(self):
+        self.gpm.create.side_effect = AppError("unconfirmed")
+        with self.assertRaises(AppError):
+            self.service.import_and_create(self.credentials[:1])
+        self.store.close()
+        self.store = Store(Path(self.temp.name) / "test.db")
+        self.service = Profiles(self.store, DEFAULT_SETTINGS, self.gpm)
+        with self.assertRaises(AppError):
+            self.service.ensure_profiles(self.store.accounts())
+        self.assertEqual(self.gpm.create.call_count, 1)
+
+    def test_preexisting_name_requires_explicit_recovery_instead_of_create(self):
+        self.gpm.profiles.return_value = [{"id": "old", "name": "one"}]
+        with self.assertRaises(AppError):
+            self.service.import_and_create(self.credentials[:1])
+        self.gpm.create.assert_not_called()
+        self.assertEqual(self.service.recovery_candidates(self.store.accounts())[0][1], [{"id": "old", "name": "one"}])
+
+    def test_multiple_new_matches_remain_unlinked(self):
+        def create(name, proxy, note):
+            self.gpm.profiles.return_value = [{"id": i, "name": name, "note": note} for i in ("x", "y")]
+            raise AppError("ambiguous")
+        self.gpm.create.side_effect = create
+        with self.assertRaises(AppError):
+            self.service.import_and_create(self.credentials[:1])
+        self.assertEqual(self.store.accounts()[0]["profile_id"], "")
+
+    def test_successful_delete_response_but_profile_remains_keeps_account(self):
+        account = self.account()
+        self.gpm.profiles.return_value = [{"id": "p1", "name": "one"}]
+        with self.assertRaises(AppError):
+            self.service.delete(account)
+        self.assertIsNotNone(self.store.account(account["key"]))
+
+    def test_already_closed_unowned_profile_can_be_deleted(self):
+        account = self.account()
+        self.gpm.close.side_effect = AppError("not running")
+        self.service.delete(account)
+        self.gpm.delete.assert_called_once_with("p1")
+        self.assertIsNone(self.store.account(account["key"]))
+
+    def test_failed_close_of_owned_profile_never_deletes(self):
+        account = self.account()
+        self.store.save_session("p1", "http://localhost:1234")
+        self.gpm.close.side_effect = AppError("still running")
+        with self.assertRaises(AppError):
+            self.service.delete(account)
+        self.gpm.delete.assert_not_called()
+
     def test_manual_external_close_releases_locks(self):
         account = self.account()
         self.gpm.start.return_value = "http://127.0.0.1:12345"
@@ -144,6 +213,42 @@ class ProfileTests(unittest.TestCase):
 
 
 class CoreTests(unittest.TestCase):
+    def test_two_gpm_installations_do_not_launch_a_third_or_allow_mutation(self):
+        with tempfile.TemporaryDirectory() as root:
+            first, second = Path(root) / "main", Path(root) / "other"
+            first.mkdir(); second.mkdir()
+            (first / "GPMLogin.exe").touch()
+            (first / "api_port.dat").write_text("19995")
+            (second / "api_port.dat").write_text("19995")
+            gpm = GPM(dict(DEFAULT_SETTINGS, gpm_mode="legacy", gpm_path=str(first / "GPMLogin.exe")))
+            with patch("autotik.gpm.running_roots", return_value=[first, second]), patch.object(gpm, "_call", return_value={"success": True}), patch.object(gpm, "launch") as launch:
+                with self.assertRaises(AppError):
+                    gpm.ready()
+                with self.assertRaises(AppError):
+                    gpm.delete("never-delete")
+                launch.assert_not_called()
+
+    def test_create_accepts_legacy_created_id_and_string_id(self):
+        from test_core import Session, Response
+        for data in ({"created_id": "new"}, "new"):
+            http = Session([Response({"success": True, "data": data})])
+            gpm = GPM(dict(DEFAULT_SETTINGS, gpm_mode="legacy"), http)
+            with patch("autotik.cores.installed_versions", return_value=["111.0.0.0"]):
+                self.assertEqual(gpm.create("test")["id"], "new")
+
+    def test_failed_delete_is_only_accepted_after_confirming_absence(self):
+        from test_core import Session, Response
+        from autotik.gpm import GPMError
+        for rows in ([], [{"id": "p1"}]):
+            http = Session([Response({"success": False, "data": None}), Response({"success": True, "data": rows})])
+            gpm = GPM(dict(DEFAULT_SETTINGS, gpm_mode="legacy"), http)
+            if rows:
+                with self.assertRaises(GPMError):
+                    gpm.delete("p1")
+            else:
+                gpm.delete("p1")
+            self.assertEqual(sum('/delete/' in c[1] for c in http.calls), 1)
+
     def test_only_installed_chrome_executables_are_selected(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)

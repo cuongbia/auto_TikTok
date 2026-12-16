@@ -9,6 +9,12 @@ from urllib.parse import quote, urlsplit
 import requests
 
 from .models import AppError, parse_proxy
+from .cores import running_roots
+
+
+class GPMError(AppError):
+    """A rejected/uncertain API operation; never exposes request credentials."""
+    pass
 
 
 class GPM:
@@ -30,10 +36,34 @@ class GPM:
                                          params=params, json=payload, timeout=(5, timeout), allow_redirects=False)
             data = response.json()
         except (requests.RequestException, ValueError):
-            raise AppError("GPM mất kết nối hoặc trả dữ liệu không hợp lệ. Kiểm tra GPM trước khi thử lại.") from None
+            raise GPMError("GPM mất kết nối hoặc trả dữ liệu không hợp lệ. Kiểm tra GPM trước khi thử lại.") from None
         if response.status_code != 200 or not isinstance(data, dict) or data.get("success") is not True:
-            raise AppError(f"GPM từ chối thao tác (HTTP {response.status_code}). Kiểm tra cấu hình và trạng thái profile.")
+            detail = ""
+            if isinstance(data, dict) and "object reference not set" in str(data.get("message", "")).lower():
+                detail = " GPM báo lỗi nội bộ: Object reference not set to an instance of an object."
+            raise GPMError(f"GPM từ chối {path.split('/')[0]}/{path.split('/')[1] if '/' in path else ''} (HTTP {response.status_code}, success=false)." + detail + " Kiểm tra đúng phiên GPM/Local API; không tự gửi lại thao tác tạo.")
         return data
+
+    def check_target(self):
+        """Do not mutate an ambiguous local server from a different installation."""
+        if urlsplit(self.url).hostname not in ("127.0.0.1", "localhost", "::1") or not self.settings.get("gpm_path"):
+            return
+        mode = self.detect()
+        configured = Path(self.settings["gpm_path"])
+        if configured.is_file():
+            configured = configured.parent
+        port = urlsplit(self.url).port or (443 if self.url.startswith("https:") else 80)
+        candidates = []
+        for root in running_roots(mode == "global"):
+            port_file = root / "api_port.dat"
+            try:
+                active_port = int(port_file.read_text().strip()) if port_file.is_file() else None
+            except (OSError, ValueError):
+                active_port = None
+            if active_port is None or active_port == port:
+                candidates.append(root)
+        if len(candidates) > 1 or (len(candidates) == 1 and candidates[0].resolve() != configured.resolve()):
+            raise AppError("Có nhiều phiên GPM hoặc phiên đang chạy khác đường dẫn đã chọn. Đóng phiên GPM không sử dụng và kiểm tra lại Local API trước khi tạo/mở/xóa profile.")
 
     def detect(self):
         if self.mode in ("legacy", "global"):
@@ -54,17 +84,29 @@ class GPM:
         try:
             mode = self.detect()
             self._call("GET", "groups", mode=mode, timeout=3)
-            return mode
         except AppError:
+            location = self.settings.get("gpm_path", "")
+            if location:
+                configured = Path(location)
+                if configured.suffix.lower() == ".exe":
+                    configured = configured.parent
+                global_mode = self.mode == "global" or "global" in Path(location).name.lower()
+                if any(root.resolve() == configured.resolve() for root in running_roots(global_mode)):
+                    raise AppError("GPM đang chạy nhưng Local API chưa trả lời. Kiểm tra cổng API hoặc khởi động lại GPM; app không mở thêm phiên GPM thứ hai.") from None
             self.launch()
+        else:
+            self.check_target()
+            return mode
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
             try:
                 mode = self.detect()
                 self._call("GET", "groups", mode=mode, timeout=3)
-                return mode
             except AppError:
                 time.sleep(1)
+            else:
+                self.check_target()
+                return mode
         raise AppError("Đã mở GPM nhưng Local API chưa sẵn sàng. Kiểm tra đăng nhập GPM và cổng API.")
 
     def launch(self):
@@ -130,6 +172,7 @@ class GPM:
         return quote(str(profile), safe="")
 
     def start(self, profile, slot=0):
+        self.check_target()
         mode = self.detect()
         if mode == "global":
             params = {"window_pos": f"{(slot % 3) * 420},{(slot // 3) * 300}",
@@ -153,6 +196,7 @@ class GPM:
         return address if address.startswith(("http://", "https://")) else "http://" + address
 
     def close(self, profile, cdp=None):
+        self.check_target()
         action = "stop" if self.detect() == "global" else "close"
         self._call("GET", f"profiles/{action}/" + self._id(profile))
         if cdp:
@@ -169,6 +213,7 @@ class GPM:
             raise AppError("Trình duyệt chưa đóng sau lệnh GPM. Khóa proxy tiếp tục được giữ.")
 
     def update(self, profile, name=None, proxy=None):
+        self.check_target()
         payload = {}
         if name is not None:
             if not name.strip():
@@ -193,7 +238,12 @@ class GPM:
         if parse_proxy(actual, allow_empty=True).raw != desired:
             raise AppError("Proxy GPM không khớp app. Gán lại proxy trước khi chạy.")
 
-    def create(self, name, proxy=""):
+    def profile(self, profile_id):
+        data = self._call("GET", "profiles/" + self._id(profile_id)).get("data")
+        return data if isinstance(data, dict) else {}
+
+    def create(self, name, proxy="", note=""):
+        self.check_target()
         if not name.strip():
             raise AppError("Tên profile không được trống.")
         from .cores import installed_versions
@@ -210,16 +260,30 @@ class GPM:
         else:
             payload = dict(profile_name=name, group_name="All", raw_proxy=raw,
                            browser_core="chromium", browser_name="Chrome", browser_version=version,
-                           is_random_browser_version=False, os="Windows 11", is_masked_webrtc=True,
-                           is_noise_canvas=True, is_noise_webgl=True)
+                           is_random_browser_version=False, os="Windows 11", webrtc_mode=2 if raw else 1,
+                           is_masked_font=True, is_noise_canvas=True, is_noise_webgl=True,
+                           is_noise_client_rect=True, is_noise_audio_context=True,
+                           is_random_screen=True, is_masked_webgl_data=True, is_masked_media_device=True)
+        if note:
+            payload["note"] = note
         data = self._call("POST", "profiles/create", payload=payload).get("data")
+        if isinstance(data, str) and data:
+            data = {"id": data, "name": name}
+        if isinstance(data, dict) and not data.get("id") and data.get("created_id"):
+            data = dict(data, id=data["created_id"])
         if not isinstance(data, dict) or not data.get("id"):
             raise AppError("GPM chưa xác nhận ID mới. Kiểm tra danh sách trước khi tạo lại.")
         return dict(data, id=str(data["id"]))
 
     def delete(self, profile):
-        self._call("GET", "profiles/delete/" + self._id(profile),
-                   params={"mode": "hard" if self.detect() == "global" else 2})
+        self.check_target()
+        try:
+            self._call("GET", "profiles/delete/" + self._id(profile),
+                       params={"mode": "hard" if self.detect() == "global" else 2})
+        except GPMError:
+            # Read back instead of replaying an ambiguous destructive request.
+            if any(str(p["id"]) == str(profile) for p in self.profiles()):
+                raise
 
     def cdp_state(self, cdp):
         try:

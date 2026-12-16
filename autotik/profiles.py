@@ -1,5 +1,6 @@
 """Account/profile lifecycle shared by table buttons and context actions."""
 import uuid
+import json
 from .engine import resources_for
 from .gpm import GPM
 from .models import AppError, parse_proxy
@@ -12,23 +13,83 @@ class Profiles:
 
     def import_and_create(self, credentials):
         self.store.import_accounts(credentials)
+        emails = {c.email.lower() for c in credentials}
+        return self.ensure_profiles([a for a in self.store.accounts() if a["email"].lower() in emails])
+
+    def ensure_profiles(self, accounts):
         self.gpm.ready()
-        by_email = {a["email"].lower(): a for a in self.store.accounts()}
+        profiles = self.gpm.profiles()
         outcomes = []
-        for credential in credentials:
-            account = by_email[credential.email.lower()]
+        for saved in accounts:
+            account = self.store.account(saved["key"])
             if account["profile_id"]:
                 outcomes.append((account["key"], "existing"))
                 continue
+            attempt = self.store.creation_attempt(account["key"])
+            if attempt:
+                profile = self._reconcile(account, attempt, profiles)
+                if not profile:
+                    raise AppError("Có lần tạo profile chưa rõ kết quả. Dùng chuột phải > Khôi phục liên kết profile; app không tự tạo thêm bản trùng.")
+                self.store.link_created_profile(account["key"], profile["id"], self._name(profile))
+                outcomes.append((account["key"], "recovered"))
+                continue
+            if any(self._name(p) == account["account_id"] for p in profiles):
+                raise AppError("GPM đã có profile trùng tên tài khoản. Dùng Khôi phục liên kết profile để chọn đúng profile, tránh tạo trùng.")
+            token = "auto_TikTok:" + uuid.uuid4().hex
+            before_ids = [str(p["id"]) for p in profiles]
+            self.store.begin_creation(account["key"], token, self.settings["gpm_url"].rstrip("/"), before_ids)
             try:
-                profile = self.gpm.create(account["account_id"], account["proxy"])
-                self.store.update(account["key"], profile_id=profile["id"], profile_name=account["account_id"], status="Đã tạo profile")
+                profile = self.gpm.create(account["account_id"], account["proxy"], note=token)
+                if str(profile["id"]) in before_ids:
+                    raise AppError("GPM trả ID đã tồn tại trước lần tạo; chưa gắn vào tài khoản.")
+                self.store.link_created_profile(account["key"], profile["id"], account["account_id"])
+                profiles.append(dict(profile, name=account["account_id"]))
                 outcomes.append((account["key"], "created"))
             except AppError:
+                try:
+                    profiles = self.gpm.profiles()
+                    recovered = self._reconcile(account, self.store.creation_attempt(account["key"]), profiles)
+                    if recovered:
+                        self.store.link_created_profile(account["key"], recovered["id"], self._name(recovered))
+                        outcomes.append((account["key"], "recovered"))
+                        continue
+                except AppError:
+                    pass
                 self.store.update(account["key"], status="Tạo profile chưa được xác nhận; kiểm tra GPM trước khi thử lại")
                 # No automatic replay of an ambiguous create operation.
                 raise
         return outcomes
+
+    @staticmethod
+    def _name(profile):
+        return profile.get("name") or profile.get("profile_name") or ""
+
+    def _reconcile(self, account, attempt, profiles):
+        if attempt["endpoint"] != self.settings["gpm_url"].rstrip("/"):
+            raise AppError("Local API đã đổi so với lần tạo. Kiểm tra đúng GPM trước khi khôi phục.")
+        before = set(json.loads(attempt["before_ids"]))
+        candidates = []
+        claimed = {a["profile_id"] for a in self.store.accounts() if a["profile_id"]}
+        for profile in profiles:
+            if str(profile["id"]) in before | claimed or self._name(profile) != account["account_id"]:
+                continue
+            note = profile.get("note")
+            if note is None:
+                note = self.gpm.profile(profile["id"]).get("note")
+            # Legacy GPM drops note on create. Its fallback is a unique exact name
+            # absent before the recorded request and a new, unclaimed ID; never
+            # match an old profile or choose among duplicate results.
+            if note == attempt["token"] or note in (None, ""):
+                candidates.append(profile)
+        return candidates[0] if len(candidates) == 1 else None
+
+    def recovery_candidates(self, accounts):
+        self.gpm.ready()
+        profiles = self.gpm.profiles()
+        claimed = {a["profile_id"] for a in self.store.accounts() if a["profile_id"]}
+        return [(a, [{"id": str(p["id"]), "name": self._name(p)} for p in profiles
+                     if str(p["id"]) not in claimed and self._name(p) == a["account_id"]])
+                for a in accounts if not a["profile_id"]]
 
     def open(self, account):
         if not account["profile_id"]:
@@ -71,9 +132,21 @@ class Profiles:
         self.store.update(account["key"], status="Profile đã đóng")
 
     def delete(self, account):
+        self.gpm.ready()
         if account["profile_id"]:
-            self.close(account)
+            owned = self.store.session(account["profile_id"]) or any(
+                r["resource"] == "profile:" + account["profile_id"] for r in self.store.leases())
+            try:
+                self.close(account)
+            except AppError:
+                if owned:
+                    raise
             self.gpm.delete(account["profile_id"])
+            if any(str(p["id"]) == account["profile_id"] for p in self.gpm.profiles()):
+                raise AppError("GPM vẫn còn profile sau lệnh xóa. Giữ tài khoản trong app để kiểm tra.")
+        elif self.store.creation_attempt(account["key"]) or any(
+                self._name(p) == account["account_id"] for p in self.gpm.profiles()):
+            raise AppError("Tài khoản chưa gắn ID nhưng có thể đã tạo profile. Khôi phục liên kết profile trước khi xóa.")
         self.store.delete_account(account["key"])
 
     def proxy(self, account, value):

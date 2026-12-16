@@ -1,63 +1,45 @@
 {
-  "version": "0.3.0",
-  "tests_passed": 93,
+  "version": "0.3.1",
+  "tests_passed": 106,
   "ui_pages": 5,
   "gpm_installed_chrome_cores": 13,
-  "gpm_write_live_verified": false,
+  "gpm_write_live_verified": true,
+  "gpm_recovery_integration": {
+    "real_gpm": true,
+    "reconciled_after_lost_response": true,
+    "create_requests": 1,
+    "deleted_from_gpm_and_app": true,
+    "browser_version": "121.0.6167.140",
+    "original_profile_count": 72,
+    "final_profile_count": 72
+  },
   "tiktok_live_actions": 0,
   "global_live_verified": false,
   "repository": "cuongbia/auto_TikTok",
   "source_sha256": {
     "main.py": "c7082d671a0df998782dd09c1015f75db62dd802bf5e31b3d053a6e83c1ae83b",
     "update_helper.py": "60fbdc4dc27d5cc08f56b01c81c54aa93a2e9d0375ecbfa7a3d422248cf438b2",
-    "autotik/__init__.py": "31b0a82c0b08f08628ff2580223d5fa0b9c5e1bd6386cb90fa586ed25e4d39e1",
+    "autotik/__init__.py": "193e1b2579722fe2bf3fd204649cf90e5ce08c2ac087294f16782abd63f5f37a",
     "autotik/cores.py": "8dde6cc59a2e70f3a763f991ab7f7c638121364afa12ef3cebd0ee5069f40a66",
-    "autotik/engine.py": "b5874fad507279adf2f2c7ffeec05f83146466f5443cd36bb04ec1e5f7b01c91",
-    "autotik/gpm.py": "cc28ec7401e43bb2589309e02968cbc45afeb04a04eccabfcc0006597d38b627",
+    "autotik/engine.py": "68796d59e01e20a17cd86e44ae48137aab5868df41982f9c39c5abcbfd15e949",
+    "autotik/gpm.py": "f075e1086ec7ff50b73878e78e6a841c44a417306deb948be10f5d8a60ff5fef",
     "autotik/mail.py": "dfe1a2a80aac9208dedba19d38d11e422cc59a09de665164a8f8808663cc74f4",
     "autotik/media.py": "ce378e8beba38ed22a1580111f9786eb2fc72f813ec3341242f2ec79d61753dc",
     "autotik/models.py": "777c1758e0eec5edf4fd7fd026ac2d32bea2a9d3689508508e009cc1b6b73b47",
-    "autotik/profiles.py": "413f62a6d6caf1f08034b3050d62fc39ce35f0e9a9b4849a22e034958c5c98f6",
+    "autotik/profiles.py": "1a27adde269e9b674bcc33ef0651c61c5e1ff5e6028de7615cf256266f71cd37",
     "autotik/release_config.py": "075645097c2875dca824899e5a2af184f3b2b08a896ae377481ada703483e65c",
     "autotik/security.py": "f7c4eb0d60324bf69222368febf29f7aa131cbb580435fb9307fab88c925cbbf",
-    "autotik/store.py": "70b6dc9f1c4c7b18430091524aa7b62679f3d0b2356d4744a4ee7d83bd4cd19a",
+    "autotik/store.py": "a5d911895eba8f6930b082c341a359e6ef8b0105a7d738dbc35f0a14abe9756e",
     "autotik/theme.py": "1bbfd9610579bcca739d1d17218d2bdc741dbf41735dbc8d3d8bcc7a1d134516",
     "autotik/tiktok.py": "de190cece12c9416474b87a4eb10e8ad9a91b721bfed01f18548ab8480d6d5db",
-    "autotik/ui.py": "876992b36e10d770e699b817d786bde08cc9d78336d02b7a4e5808f26766248f",
+    "autotik/ui.py": "eac3f9915751dc64beb375f111c83ba1f6cbd86c72d804d5b405a7a79e72f2c0",
     "autotik/updater.py": "abfb35dbf501aae2c850521627d9e302b11001a633995c98625d93527cf1a7fc"
   },
   "exe_smoke": {
-    "version": "0.3.0",
+    "version": "0.3.1",
     "pages": 5,
     "accounts": 0,
     "visible": true,
     "live_actions": 0
-  },
-  "installer_integration": [
-    {
-      "scenario": "install",
-      "state": "installed",
-      "resume": true,
-      "preserved_data": true,
-      "live_actions": 0
-    },
-    {
-      "scenario": "rollback",
-      "state": "rolled_back",
-      "resume": true,
-      "preserved_data": true,
-      "live_actions": 0
-    }
-  ],
-  "github_release_status": "published",
-  "github_release_url": "https://github.com/cuongbia/auto_TikTok/releases/tag/v0.3.0",
-  "github_release_source_commit": "9a5256d978105b57e8d6f90df91819d8f725d0e6",
-  "github_workflow_run_id": 49746397722,
-  "public_online_check": true,
-  "public_download": {
-    "verified": true,
-    "version": "0.3.0",
-    "bytes": 114261118,
-    "sha256": "2f746ae95144a4ed1131e3837d4dbaaef8a792432a8dee5f68e5903f27c12797"
   }
 }
