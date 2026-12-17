@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .engine import resources_for
 from .gpm import GPM
 from .models import AppError, parse_proxy
+from .lifecycle import stop_profile
 
 
 class Profiles:
@@ -24,7 +25,9 @@ class Profiles:
         endpoints = {s["cdp"] for item in snapshots if not item["active"] or engine_idle for s in item["sessions"]}
         def inspect(cdp):
             client = self.gpm if self.injected_gpm else GPM(self.settings)
-            return cdp, client.cdp_state(cdp)
+            process = next((json.loads(s["process"]) for item in snapshots for s in item["sessions"]
+                            if s["cdp"] == cdp and s.get("process")), None)
+            return cdp, client.cdp_state(cdp, process) if process else client.cdp_state(cdp)
         # Old machines can leave many unreachable addresses; avoid serial timeouts.
         with ThreadPoolExecutor(max_workers=8) as pool:
             observed = dict(pool.map(inspect, endpoints))
@@ -43,6 +46,33 @@ class Profiles:
             else:
                 result["kept"] += 1
         return result
+
+    def cleanup_finished_lease(self, snapshot):
+        """Finish a previous automatic task without closing an intentional manual session."""
+        if not self.store.claim_lease_cleanup(snapshot):
+            return False
+        try:
+            sessions = {s["profile_id"]: s["cdp"] for s in snapshot["sessions"]}
+            processes = {s["profile_id"]: json.loads(s["process"]) for s in snapshot["sessions"] if s.get("process")}
+            profiles = [r[8:] for r in snapshot["resources"] if r.startswith("profile:")]
+            manual = snapshot["mode"] == "manual" or snapshot["owner"].startswith("manual:")
+            for pid in profiles:
+                cdp = sessions.get(pid)
+                if manual:
+                    process = processes.get(pid)
+                    if (not cdp and not process) or (self.gpm.cdp_state(cdp, process) if process else self.gpm.cdp_state(cdp)) != "closed":
+                        return False
+                else:
+                    process = processes.get(pid)
+                    if process:
+                        stop_profile(self.gpm, pid, cdp, process)
+                    else:
+                        stop_profile(self.gpm, pid, cdp)
+            return self.store.release_idle_lease(snapshot, finishing_cleanup=True)
+        except Exception:
+            return False
+        finally:
+            self.store.end_lease_cleanup(snapshot["owner"])
 
     def ensure_profiles(self, accounts):
         self.gpm.ready()
@@ -169,7 +199,7 @@ class Profiles:
             self.gpm.ready()
             attempted = True
             cdp = self.gpm.start(account["profile_id"])
-            self.store.save_session(account["profile_id"], cdp)
+            self.store.save_session(account["profile_id"], cdp, self.gpm.processes.get(str(account["profile_id"])))
             self.store.update(account["key"], status="Profile đang mở")
         except Exception:
             if not attempted:
@@ -179,6 +209,9 @@ class Profiles:
                 self.gpm.close(account["profile_id"])
                 self.store.release(owner)
             except Exception:
+                identity = self.gpm.processes.get(str(account["profile_id"]))
+                if isinstance(identity, dict):
+                    self.store.save_session(account["profile_id"], "", identity)
                 self.store.update(account["key"], status="Chưa xác nhận mở/đóng profile; cần kiểm tra")
             raise
 
@@ -191,7 +224,7 @@ class Profiles:
                 row = self.store.db.execute("SELECT state FROM jobs WHERE id=?", (owner,)).fetchone()
                 if row and row[0] in ("running", "queued", "update_wait"):
                     raise AppError("Profile đang chạy tác vụ; dừng tác vụ trước khi đóng.")
-        self.gpm.close(profile_id, cdp=self.store.session(profile_id))
+        stop_profile(self.gpm, profile_id, self.store.session(profile_id), self.store.session_process(profile_id))
         self.store.remove_session(profile_id)
         for owner in owners:
             self.store.release(owner)
@@ -252,7 +285,11 @@ class Profiles:
                     cdp = self.store.session(pid)
                     owners = {r["owner"] for r in self.store.leases() if r["resource"] == "profile:" + pid}
                     try:
-                        client.close(pid, cdp=cdp)
+                        process = self.store.session_process(pid)
+                        if process:
+                            client.close(pid, cdp=cdp, process=process)
+                        else:
+                            client.close(pid, cdp=cdp)
                     except AppError:
                         if cdp and client.cdp_state(cdp) != "closed":
                             raise

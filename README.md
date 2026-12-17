@@ -1,5 +1,11 @@
 # auto_TikTok
 
+Phiên bản 0.4.5: sửa vòng đời profile và bộ điều phối hàng đợi. Luồng tự động đóng Chrome cả khi gặp OTP/CAPTCHA hoặc lỗi cần kiểm tra, xác nhận đóng rồi nhả toàn bộ khóa profile/proxy/link xoay. Khi GPM đóng lỗi, app thử lại và dùng CDP để đóng; hàng đợi được giữ để tự chạy tiếp khi proxy rảnh, không chuyển toàn bộ phần còn lại sang blocked rồi bỏ. Phiên tự động từ lượt trước được thu hồi nền. Profile mở thủ công vẫn giữ để thao tác tay và phải đóng trước khi dùng chung proxy.
+
+Trên Windows, app lưu PID cùng thời điểm tạo tiến trình và kiểm tra tiến trình gốc đã thoát, xử lý cả trường hợp cổng CDP báo timeout sau khi Chrome đã đóng. Nút Chạy hiển thị số tài khoản thực sự được chọn; bảng hiển thị số đã xử lý/tổng, đang chạy, chờ proxy và đang thu hồi. Với 20 luồng và 9 proxy có endpoint/link xoay độc lập, tối đa 9 profile chạy đồng thời rồi tiếp tục các profile còn lại. Sau khi cập nhật từ bản cũ, dùng **Gỡ khóa cũ** một lần nếu còn khóa không có thông tin tiến trình.
+
+Cửa sổ Chrome dùng lại vị trí đã trống giữa các lượt để tránh các lượt sau mở ra ngoài màn hình.
+
 Phiên bản 0.4.4: thêm nút **Gỡ khóa cũ** trên trang Tài khoản. Khi đã đóng các profile, bấm nút và xác nhận để giải phóng khóa profile/proxy của phiên bị mất thông tin hoặc lượt chạy cũ đã dừng. App kiểm tra CDP, giữ phiên xác nhận còn mở, kiểm tra lại phiên trước khi gỡ và giữ checkpoint. Khóa chỉ còn proxy được tự dọn khi không có lượt chạy. Thông báo bị giữ khóa có hướng dẫn dùng nút khôi phục này.
 
 Phiên bản 0.4.3: hiển thị tiến độ xóa dạng `2/100 — tên profile (ID)`, phân biệt đối chiếu, đang xóa, đã xóa và chờ thử lại. Khi danh sách GPM xác nhận profile không còn, yêu cầu xóa được hoàn tất; phiên CDP cũ không giữ yêu cầu xóa treo. Danh sách GPM được dùng chung trong một lượt xử lý cùng cấu hình, tránh đọc lại cho từng dòng đã mất. Dọn video dùng nhãn riêng; loading kết thúc sau mỗi lượt, không giữ khi đang chờ thử lại.

@@ -363,6 +363,11 @@ class MainWindow(QMainWindow):
         self.stop_button = button("Dừng", self.stop, "danger")
         self.pause_button.setEnabled(False)
         self.stop_button.setEnabled(False)
+        self.model.dataChanged.connect(self.update_selection_count)
+        self.model.layoutChanged.connect(self.update_selection_count)
+        self.model.modelReset.connect(self.update_selection_count)
+        self.table.selectionModel().selectionChanged.connect(self.update_selection_count)
+        self.update_selection_count()
         layout.addLayout(self.row(self.run_button, self.pause_button, self.stop_button,
             button("Thư mục riêng", self.account_folder)))
         layout.addWidget(label("Chuột phải vào dòng để đổi proxy, xóa profile, chọn quy trình, mở profile, lấy thông tin hoặc đăng nhập.", "subtitle"))
@@ -373,6 +378,10 @@ class MainWindow(QMainWindow):
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         form.setVerticalSpacing(12)
         return group, form
+
+    def update_selection_count(self, *args):
+        if hasattr(self, "run_button"):
+            self.run_button.setText(f"Chạy {len(self.selected(required=False))} tài khoản đã chọn")
 
     def input(self, key, kind="line", options=None, minimum=0, maximum=100):
         value = self.settings[key]
@@ -585,6 +594,9 @@ class MainWindow(QMainWindow):
         self.update_loading_ui()
         if hasattr(self, "proxy_list"):
             self.proxy_list.setPlainText("\n".join(f"{p.endpoint}  |  {'Có link xoay' if p.rotate_url else 'Chưa có link xoay'}" for p in self.store.proxies()))
+        if self.engine and self.engine.progress:
+            progress = self.engine.progress
+            self.summary.setText(self.summary.text() + f"\nLượt chạy: {progress['processed']}/{progress['total']} | Đang chạy {progress['running']}/{progress['threads']} | Chờ proxy {progress['waiting']} | Đang thu hồi {progress['closing']}")
 
     def selected(self, required=True):
         keys = self.model.checked.copy()
@@ -905,15 +917,9 @@ class MainWindow(QMainWindow):
                 raise AppError("Dừng lượt chạy trước khi đóng profile.")
             settings = self.collect_settings()
             def close():
-                gpm = GPM(settings)
-                for a in accounts:
-                    owners = {r["owner"] for r in self.store.leases() if r["resource"] == "profile:" + a["profile_id"]}
-                    gpm.close(a["profile_id"], cdp=self.store.session(a["profile_id"]))
-                    self.store.remove_session(a["profile_id"])
-                    for owner in owners:
-                        self.store.release(owner)
-                        self.store.job(owner, "closed", "Người dùng đã đóng profile qua app")
-                    self.store.update(a["key"], status="Đã đóng profile")
+                service = Profiles(self.store, settings)
+                for account in accounts:
+                    service.close(account)
             self.async_task(close, mutate=True)
         except AppError as exc:
             self.error(str(exc))
@@ -955,7 +961,7 @@ class MainWindow(QMainWindow):
         self.stop_button.setEnabled(False)
         self.run_button.setEnabled(True)
         self.refresh()
-        self.statusBar().showMessage("Lượt chạy kết thúc. Profile cần xử lý thủ công vẫn được giữ proxy.")
+        self.statusBar().showMessage("Lượt chạy kết thúc. Xem kết quả từng profile trên bảng và Lịch sử.")
         if self.update_pending and self.downloaded_update:
             QTimer.singleShot(100, self.finish_update)
 
@@ -1260,7 +1266,9 @@ class MainWindow(QMainWindow):
         settings = dict(self.settings)
         def check():
             def one(session):
-                return session, GPM(settings).cdp_state(session["cdp"])
+                process = json.loads(session["process"]) if session.get("process") else None
+                client = GPM(settings)
+                return session, client.cdp_state(session["cdp"], process) if process else client.cdp_state(session["cdp"])
             with ThreadPoolExecutor(max_workers=8) as pool:
                 return list(pool.map(one, sessions))
         task = Task(check)

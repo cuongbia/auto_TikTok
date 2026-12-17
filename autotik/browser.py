@@ -6,6 +6,57 @@ import requests
 from playwright.sync_api import Error as BrowserError
 from .models import NeedsManual
 from .window import window_bounds
+from .processes import capture_process
+
+
+def browser_process(browser, endpoint):
+    if urlsplit(endpoint).hostname not in ("localhost", "127.0.0.1", "::1"):
+        return None
+    try:
+        session = browser.new_browser_cdp_session()
+        try:
+            data = session.send("SystemInfo.getProcessInfo")
+            for entry in data.get("processInfo", []):
+                if entry.get("type") == "browser":
+                    return capture_process(entry.get("id"))
+        finally:
+            try:
+                session.detach()
+            except BrowserError:
+                pass
+    except (BrowserError, ValueError, TypeError):
+        return None
+
+
+def close_cdp_browser(endpoint):
+    """Close the actual browser process, not just its automation connection."""
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as playwright:
+        options = {"timeout": 5000}
+        if "no_defaults" in inspect.signature(playwright.chromium.connect_over_cdp).parameters:
+            options["no_defaults"] = True
+        browser = playwright.chromium.connect_over_cdp(browser_socket(endpoint), **options)
+        identity = browser_process(browser, endpoint)
+        for context in browser.contexts:
+            for page in context.pages:
+                page.on("dialog", lambda dialog: dialog.accept() if dialog.type == "beforeunload" else dialog.dismiss())
+        session = browser.new_browser_cdp_session()
+        try:
+            session.send("Browser.close")
+        except BrowserError:
+            if browser.is_connected():
+                raise
+        return identity
+
+
+def cdp_process(endpoint):
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as playwright:
+        options = {"timeout": 3000}
+        if "no_defaults" in inspect.signature(playwright.chromium.connect_over_cdp).parameters:
+            options["no_defaults"] = True
+        browser = playwright.chromium.connect_over_cdp(browser_socket(endpoint), **options)
+        return browser_process(browser, endpoint)
 
 
 def restore_window(context, page, slot, report):

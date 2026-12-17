@@ -37,6 +37,10 @@ jobs:
         run: python -m unittest discover -s tests -p test_core.py -v
       - name: Test update and recovery
         run: python -m unittest discover -s tests -p test_updates.py -v
+      - name: Test full queues with 20 threads and 9 proxies
+        run: python -m unittest discover -s tests -p test_scheduler_lifecycle.py -v
+      - name: Test confirmed browser shutdown and fallback
+        run: python -m unittest discover -s tests -p test_lifecycle.py -v
       - name: Test account and profile management
         run: python -m unittest discover -s tests -p test_profiles.py -v
       - name: Test account table interactions

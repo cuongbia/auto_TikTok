@@ -151,6 +151,53 @@ class ProfileTests(unittest.TestCase):
         self.store.acquire(["proxy:new"], "manual:old")
         self.assertFalse(self.store.release_idle_lease(snapshot, engine_idle=True))
 
+    def test_cleanup_reservation_blocks_manual_adoption_and_monitor_release(self):
+        account = self.account()
+        self.store.acquire(resources_for(account), "manual:old")
+        self.store.save_session("p1", "http://127.0.0.1:12345")
+        snapshot = self.store.lease_snapshots()[0]
+        self.assertTrue(self.store.claim_lease_cleanup(snapshot))
+        try:
+            job = self.store.new_job(account["key"], "login")
+            self.assertFalse(self.store.adopt_manual(resources_for(account), job, account["key"]))
+            self.assertFalse(self.store.externally_closed("p1", "http://127.0.0.1:12345"))
+            self.assertFalse(self.store.release_idle_lease(snapshot))
+        finally:
+            self.store.end_lease_cleanup(snapshot["owner"])
+
+    def test_cleanup_never_closes_intentional_manual_session(self):
+        account = self.account()
+        self.store.acquire(resources_for(account), "manual:old")
+        self.store.save_session("p1", "http://127.0.0.1:12345")
+        self.gpm.cdp_state.return_value = "open"
+        snapshot = self.store.lease_snapshots()[0]
+        self.assertFalse(self.service.cleanup_finished_lease(snapshot))
+        self.gpm.close.assert_not_called()
+        self.assertTrue(self.store.leases())
+        self.assertEqual(self.store.closing_owners, set())
+
+    def test_finished_automatic_session_is_closed_and_all_resources_released(self):
+        account = self.account()
+        job = self.store.new_job(account["key"], "full")
+        self.store.job(job, "needs_manual", "OTP failed")
+        self.store.acquire(resources_for(account), job)
+        self.store.save_session("p1", "http://127.0.0.1:12345")
+        self.assertTrue(self.service.cleanup_finished_lease(self.store.lease_snapshots()[0]))
+        self.gpm.close.assert_called_once()
+        self.assertEqual(self.store.leases(), [])
+        self.assertEqual(self.store.sessions(), [])
+
+    def test_failed_cleanup_does_not_unlock_a_still_running_browser(self):
+        account = self.account()
+        job = self.store.new_job(account["key"], "full")
+        self.store.job(job, "completed")
+        self.store.acquire(resources_for(account), job)
+        self.store.save_session("p1", "http://127.0.0.1:12345")
+        with patch("autotik.profiles.stop_profile", side_effect=AppError("Still open")):
+            self.assertFalse(self.service.cleanup_finished_lease(self.store.lease_snapshots()[0]))
+        self.assertTrue(self.store.leases())
+        self.assertEqual(self.store.closing_owners, set())
+
     def test_failed_ready_does_not_close_existing_browser(self):
         account = self.account()
         self.gpm.ready.side_effect = AppError("offline")

@@ -10,9 +10,12 @@ from playwright.sync_api import sync_playwright
 from .gpm import GPM
 from .media import reserve_media
 from .media import queue_posted_video_cleanup, cleanup_posted_videos
-from .browser import connect_ready, existing_page, restore_window
+from .browser import connect_ready, existing_page, restore_window, browser_process
 from .models import AppError, Cancelled, NeedsManual, UpdateCheckpoint, parse_proxy
 from . import tiktok
+from .lifecycle import stop_profile
+
+CLEANUP_RETRY_SECONDS = 3
 
 
 class Control:
@@ -100,6 +103,7 @@ class Engine:
         self.account_guard = threading.RLock()
         self.account_cancellations = {}
         self.active_account_keys = set()
+        self.progress = {}
 
     def account_cancellation(self, key):
         with self.account_guard:
@@ -154,61 +158,110 @@ class Engine:
 
     def _schedule(self, accounts, mode, resume_entries=None):
         pending = list(resume_entries or [])
+        active, closing, retry_after = {}, {}, {}
+        owned_jobs = {job for _, job in pending}
+        total = len(pending)
         try:
             self.store.run_state(self.run_id, "active", self.control.paused.is_set())
-            cleanup_posted_videos(self.store)
+            try:
+                cleanup_posted_videos(self.store)
+            except Exception:
+                self.notify("", "Chưa dọn được video cũ; vẫn tiếp tục hàng đợi profile")
             for account in accounts:
                 job_mode = account.get("workflow", "full") if mode == "assigned" else mode
                 account = dict(account, _job_mode=job_mode)
                 job = self.store.new_job(account["key"], job_mode, self.run_id)
+                owned_jobs.add(job)
                 pending.append((account, job))
                 self.report(account["key"], "Đang chờ profile/proxy rảnh")
-            with ThreadPoolExecutor(max_workers=self.settings["threads"]) as pool:
-                active = {}
-                slots = list(range(self.settings["threads"]))
-                while pending or active:
+            total = len(pending)
+            threads = max(1, int(self.settings["threads"]))
+            with ThreadPoolExecutor(max_workers=threads) as pool, ThreadPoolExecutor(max_workers=min(8, threads)) as closer:
+                while True:
+                    for future in list(active):
+                        if not future.done():
+                            continue
+                        slot, account, job = active.pop(future)
+                        try:
+                            future.result()
+                        except Exception:
+                            self.store.job(job, "failed", "Lỗi riêng profile; các profile còn lại vẫn tiếp tục")
+                            self.report(account["key"], "Lỗi riêng profile; đang thu hồi phiên")
+                    for future in list(closing):
+                        if future.done():
+                            owner = closing.pop(future)
+                            try:
+                                future.result()
+                            except Exception:
+                                pass
+                            retry_after[owner] = time.monotonic() + CLEANUP_RETRY_SECONDS
                     if self.control.update_requested.is_set():
                         for account, job in pending:
                             self.store.job(job, "update_wait", "Chờ tiếp tục sau cập nhật")
                         pending.clear()
                     if self.control.stopped.is_set():
+                        for future in closing:
+                            future.cancel()
                         for account, job in pending:
                             self.store.job(job, "cancelled", "Đã dừng trước khi chạy")
                             self.report(account["key"], "Đã dừng trước khi chạy")
                         pending.clear()
-                    if not self.control.paused.is_set() and not self.control.stopped.is_set() and not self.control.update_requested.is_set():
+                    active_owners = {item[2] for item in active.values()}
+                    snapshots = self.store.lease_snapshots()
+                    unfinished = [s for s in snapshots if s["owner"] in owned_jobs
+                                  and s["mode"] != "manual" and s["owner"] not in active_owners]
+                    if not pending and not active and not closing and (not unfinished or self.control.stopped.is_set()):
+                        self.progress = {"total": total, "processed": total, "running": 0,
+                                         "waiting": 0, "closing": 0, "threads": threads}
+                        self.notify("", f"Đã xử lý {total}/{total} profile; lượt chạy đã kết thúc")
+                        break
+                    wanted = {r for account, _ in pending for r in resources_for(account)}
+                    recovering = set(closing.values())
+                    for snapshot in snapshots:
+                        owner = snapshot["owner"]
+                        if (snapshot["active"] or owner in active_owners or owner in recovering
+                                or time.monotonic() < retry_after.get(owner, 0)):
+                            continue
+                        if not (owner in owned_jobs or wanted.intersection(snapshot["resources"])):
+                            continue
+                        if self.control.stopped.is_set():
+                            continue
+                        from .profiles import Profiles
+                        future = closer.submit(Profiles(self.store, self.settings).cleanup_finished_lease, snapshot)
+                        closing[future] = owner
+                    if not (self.control.paused.is_set() or self.control.stopped.is_set() or self.control.update_requested.is_set()):
                         for account, job in list(pending):
                             if self.account_cancellation(account["key"]).is_set():
                                 self.store.job(job, "cancelled", "Người dùng đã xóa tài khoản")
                                 pending.remove((account, job))
                                 continue
-                            if not slots:
+                            if len(active) >= threads:
                                 break
-                            if self.store.acquire(resources_for(account), job) or self.store.adopt_manual(resources_for(account), job, account["key"]):
-                                slot = slots.pop(0)
+                            resources = resources_for(account)
+                            if self.store.acquire(resources, job) or self.store.adopt_manual(resources, job, account["key"]):
+                                held = {r["owner"] for r in self.store.leases()}
+                                occupied = {item[0] for item in active.values() if item[2] in held}
+                                slot = next(i for i in range(threads) if i not in occupied)
                                 pending.remove((account, job))
-                                active[pool.submit(self._worker, account, job, account.get("_job_mode", mode), slot)] = slot
-                        # Persistent/manual leases need an explicit close, rather than waiting forever.
-                        if pending and not active:
-                            for account, job in pending:
-                                self.store.job(job, "blocked", "Profile/proxy đang được giữ bởi phiên thủ công hoặc lượt gián đoạn")
-                                self.report(account["key"], "Đang bị giữ proxy/profile: đóng profile bằng app rồi chạy lại")
-                            pending.clear()
+                                future = pool.submit(self._worker, account, job, account.get("_job_mode", mode), slot)
+                                active[future] = (slot, account, job)
+                    progress = {"total": total, "processed": total-len(pending)-len(active),
+                                "running": len(active), "waiting": len(pending), "closing": len(closing), "threads": threads}
+                    if progress != self.progress:
+                        self.progress = progress
+                        self.notify("", f"Đã xử lý {progress['processed']}/{total} | đang chạy {len(active)}/{threads} | chờ {len(pending)} | đang thu hồi {len(closing)} phiên")
                     if active:
-                        done, _ = wait(active, timeout=0.2, return_when=FIRST_COMPLETED)
-                        for future in done:
-                            slots.append(active.pop(future))
-                            future.result()
+                        wait(active, timeout=.2, return_when=FIRST_COMPLETED)
                     else:
-                        self.control.stopped.wait(0.2)
+                        time.sleep(.2)
         except Exception:
             for account, job in pending:
-                self.store.job(job, "failed", "Lỗi điều phối")
-                self.report(account["key"], "Lỗi điều phối; xem lại cấu hình và lịch sử")
+                self.store.job(job, "failed", "Lỗi điều phối; chưa chạy profile này")
+                self.report(account["key"], "Lỗi điều phối; chưa chạy profile này")
         finally:
             if self.run_id:
-                self.store.run_state(self.run_id, "update_ready" if self.control.update_requested.is_set() else "completed",
-                                     self.update_was_paused)
+                self.store.run_state(self.run_id, "update_ready" if self.control.update_requested.is_set() else
+                                     "cancelled" if self.control.stopped.is_set() else "completed", self.update_was_paused)
             self.finished()
 
     def _worker(self, account, job, mode, slot):
@@ -218,6 +271,16 @@ class Engine:
         self.control.bind_account(self.account_cancellation(key))
         try:
             return self._worker_run(account, job, mode, slot)
+        except Exception:
+            self.store.job(job, "failed", "Lỗi khởi tạo profile; đang thu hồi phiên")
+            self.report(key, "Lỗi khởi tạo profile; đang thu hồi phiên")
+            try:
+                stop_profile(GPM(self.settings), account["profile_id"], self.store.session(account["profile_id"]),
+                             self.store.session_process(account["profile_id"]))
+                self.store.remove_session(account["profile_id"])
+                self.store.release(job)
+            except Exception:
+                self.report(key, "Đang chờ xác nhận đóng Chrome; hàng đợi sẽ tự thử lại")
         finally:
             with self.account_guard:
                 self.active_account_keys.discard(key)
@@ -229,7 +292,8 @@ class Engine:
         attempted_open = False
         keep_open = False
         submitted = False
-        cdp = None
+        cdp = self.store.session(account["profile_id"])
+        attempted_open = bool(cdp or self.store.session_process(account["profile_id"]))
         yielded = False
         progress = self.store.checkpoint(job)
         done = progress.setdefault("done", [])
@@ -248,13 +312,15 @@ class Engine:
                 gpm.verify_proxy(account["profile_id"], spec.raw)
             has_actions = (mode in ("interact", "full") and "interact" not in done) or (mode in ("upload", "full") and "upload" not in done)
             previous_cdp = self.store.session(account["profile_id"])
-            if previous_cdp and gpm.cdp_state(previous_cdp) == "closed":
+            previous_process = self.store.session_process(account["profile_id"])
+            if (previous_cdp or previous_process) and (gpm.cdp_state(previous_cdp, previous_process) if previous_process else gpm.cdp_state(previous_cdp)) == "closed":
                 self.store.remove_session(account["profile_id"])
                 previous_cdp = None
-            if previous_cdp and has_actions:
+                previous_process, cdp, attempted_open = None, None, False
+            if (previous_cdp or previous_process) and has_actions:
                 report("Đóng phiên do app đang giữ trước khi xoay proxy")
                 attempted_open, opened = True, True
-                gpm.close(account["profile_id"], cdp=previous_cdp)
+                stop_profile(gpm, account["profile_id"], previous_cdp, previous_process)
                 self.store.remove_session(account["profile_id"])
                 previous_cdp, attempted_open, opened = None, False, False
             if has_actions:
@@ -268,9 +334,12 @@ class Engine:
             attempted_open = True
             cdp = previous_cdp or gpm.start(account["profile_id"], slot)
             opened = True
-            self.store.save_session(account["profile_id"], cdp)
+            self.store.save_session(account["profile_id"], cdp, gpm.processes.get(str(account["profile_id"])))
             with sync_playwright() as playwright:
                 browser = connect_ready(playwright.chromium, cdp, self.control, report)
+                identity = browser_process(browser, cdp)
+                if identity:
+                    self.store.save_session(account["profile_id"], cdp, identity)
                 context, page = existing_page(browser)
                 if gpm.detect() == "global":
                     restore_window(context, page, slot, report)
@@ -346,7 +415,7 @@ class Engine:
             self.store.job(job, "update_wait", str(exc))
             report(str(exc))
         except NeedsManual as exc:
-            keep_open = opened
+            keep_open = opened and mode == "manual"
             message = str(exc)
             report(message)
             self.store.job(job, "needs_manual", message)
@@ -363,13 +432,16 @@ class Engine:
                 self.store.release_unsubmitted(job)
             if not keep_open and attempted_open:
                 try:
-                    gpm.close(account["profile_id"], cdp=cdp)
+                    stop_profile(gpm, account["profile_id"], cdp, self.store.session_process(account["profile_id"]))
                     self.store.remove_session(account["profile_id"])
                 except Exception:
                     keep_open = True
-                    report("Chưa xác nhận đóng profile; giữ khóa proxy để tránh xoay nhầm")
+                    identity = gpm.processes.get(str(account["profile_id"]))
+                    if not self.store.session(account["profile_id"]) and isinstance(identity, dict):
+                        self.store.save_session(account["profile_id"], cdp or "", identity)
+                    report("Chưa xác nhận đóng Chrome; đang tự thử đóng lại, giữ nguyên các profile chờ")
                     if yielded:
-                        self.store.job(job, "needs_manual", "Chưa xác nhận đóng profile trước cập nhật")
+                        self.store.job(job, "update_close_wait", "Đang tự đóng profile trước cập nhật")
             if not keep_open:
                 self.store.release(job)
             try:

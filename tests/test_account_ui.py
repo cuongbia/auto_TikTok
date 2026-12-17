@@ -149,6 +149,26 @@ class AccountUITests(unittest.TestCase):
         self.window.monitor_profiles()
         self.assertEqual(self.store.leases(), [])
 
+    def test_selected_count_keeps_hidden_checked_accounts_in_queue(self):
+        self.window.select_all(True)
+        self.window.search.setText(self.store.accounts()[0]["account_id"])
+        self.assertEqual(self.window.model.rowCount(), 1)
+        self.assertEqual(len(self.window.selected()), 3)
+        self.assertIn("3", self.window.run_button.text())
+
+    def test_process_exit_releases_session_even_if_debug_port_is_unreachable(self):
+        self.store.acquire(["profile:p0", "proxy:direct"], "manual:old")
+        identity = {"pid": 123, "created": 111}
+        self.store.save_session("p0", "http://127.0.0.1:12345", identity)
+        with self.store.db:
+            self.store.db.execute("UPDATE sessions SET opened=0")
+        with patch("autotik.gpm.process_state", return_value="closed"):
+            for _ in range(2):
+                self.window.monitor_profiles()
+                self.wait_for_idle()
+        self.assertEqual(self.store.leases(), [])
+        self.assertEqual(self.store.sessions(), [])
+
     def test_recovery_rechecks_scheduler_after_confirmation(self):
         self.store.acquire(["profile:p0", "proxy:direct"], "manual:old")
         def started(*args):

@@ -1,4 +1,12 @@
-# Kiểm chứng bản 0.4.4
+# Kiểm chứng bản 0.4.5
+
+205 kiểm tra đã qua: 55 core, 56 profile, 29 UI, 4 hàng đợi/vòng đời, 10 đóng trình duyệt/tiến trình, 51 browser/reference/update. Hàng đợi mô phỏng 100 profile với 20 luồng và 9 proxy độc lập chạy đủ hai lượt, đạt đỉnh 9 đồng thời, không trùng proxy, không sót profile hoặc khóa sau mỗi lượt. Kiểm tra lỗi khởi tạo riêng tài khoản không hủy hàng đợi; lỗi đóng tạm thời tự thử lại rồi tiếp tục profile chờ; khi chưa xác nhận đóng, hàng đợi chờ chứ không bị bỏ. Lỗi kiểm tra ban đầu vẫn đóng phiên đã nhận từ lượt trước trước khi trả proxy.
+
+Kiểm tra Chrome thật cục bộ (profile thử riêng, không tài khoản TikTok thật): đóng qua CDP và xác nhận PID gốc đã thoát, kể cả khi kiểm tra TCP trả timeout. Kiểm tra PID được dùng lại, lỗi quyền đọc tiến trình, lưu thông tin tiến trình qua khởi động lại, thiếu địa chỉ CDP lúc khởi tạo, và checkpoint chờ đóng trước cập nhật. Kiểm tra chọn 3 tài khoản rồi lọc còn 1 dòng vẫn giữ đủ 3 tài khoản trong danh sách chạy.
+
+Chưa xác minh lượt chạy TikTok thật với 9 proxy của người dùng. Phiên mở thủ công đang sống vẫn giữ tài nguyên cho tới khi đóng; kết quả OTP/CAPTCHA hoặc bài gửi chưa xác nhận vẫn cần xem lại trong Lịch sử.
+
+## Lịch sử 0.4.4
 
 Ngày 17/12/2026: 181 kiểm tra đã qua (52 profile, 27 UI, 102 core/browser/reference/update). Kiểm tra gỡ đồng thời khóa profile/proxy mất phiên; CDP không rõ chỉ được gỡ sau xác nhận; CDP còn mở và worker đang chạy vẫn được giữ. Kiểm tra phiên hoặc nhóm khóa vừa thay đổi không bị gỡ bởi kết quả kiểm tra cũ. Lượt chạy đã dừng giữ checkpoint và bài đã gửi, giải phóng giữ chỗ nội dung chưa gửi. UI chặn gỡ khóa khi đang chạy, kiểm tra lại sau hộp xác nhận và hoãn tự tiếp tục khi đang xử lý.
 

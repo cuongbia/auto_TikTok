@@ -16,6 +16,7 @@ class Store:
         self.vault = SecretBox(self.path.parent)
         self.guard = threading.RLock()
         self.creating_profiles = set()
+        self.closing_owners = set()
         self.db = sqlite3.connect(str(path), check_same_thread=False, timeout=15)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
@@ -58,6 +59,8 @@ class Store:
             self.db.execute("ALTER TABLE accounts ADD COLUMN workflow TEXT DEFAULT 'full'")
         if "opened" not in {r[1] for r in self.db.execute('PRAGMA table_info(sessions)')}:
             self.db.execute("ALTER TABLE sessions ADD COLUMN opened REAL DEFAULT 0")
+        if "process" not in {r[1] for r in self.db.execute('PRAGMA table_info(sessions)')}:
+            self.db.execute("ALTER TABLE sessions ADD COLUMN process TEXT DEFAULT ''")
         for name in ("core_version", "error_kind"):
             if name not in {r[1] for r in self.db.execute('PRAGMA table_info(profile_creations)')}:
                 self.db.execute(f"ALTER TABLE profile_creations ADD COLUMN {name} TEXT DEFAULT ''")
@@ -166,6 +169,8 @@ class Store:
             if not self.db.execute("SELECT 1 FROM sessions WHERE profile_id=?", (profile[8:],)).fetchone():
                 return False
             old_owner = lease[0]
+            if old_owner in self.closing_owners:
+                return False
             old_job = self.db.execute("SELECT account_key,state FROM jobs WHERE id=?", (old_owner,)).fetchone()
             if not old_owner.startswith("manual:") and not (old_job and old_job[0] == account_key and old_job[1] in ("manual", "needs_manual")):
                 return False
@@ -198,12 +203,29 @@ class Store:
                     row = self.db.execute("SELECT * FROM sessions WHERE profile_id=?", (pid,)).fetchone()
                     if row:
                         sessions.append(dict(row))
-                job = self.db.execute("SELECT state FROM jobs WHERE id=?", (owner,)).fetchone()
+                job = self.db.execute("SELECT state,mode,run_id,account_key FROM jobs WHERE id=?", (owner,)).fetchone()
                 result.append({"owner": owner, "resources": sorted(resources), "sessions": sessions,
-                               "active": bool(job and job[0] in ("running", "queued", "update_wait"))})
+                               "active": bool(job and job[0] in ("running", "queued", "update_wait")),
+                               "state": job[0] if job else "", "mode": job[1] if job else "manual",
+                               "run_id": job[2] if job else "", "account_key": job[3] if job else ""})
             return result
 
-    def release_idle_lease(self, snapshot, engine_idle=False):
+    def claim_lease_cleanup(self, snapshot):
+        with self.guard:
+            owner = snapshot["owner"]
+            if owner in self.closing_owners:
+                return False
+            current = next((s for s in self.lease_snapshots() if s["owner"] == owner), None)
+            if current != snapshot or snapshot["active"]:
+                return False
+            self.closing_owners.add(owner)
+            return True
+
+    def end_lease_cleanup(self, owner):
+        with self.guard:
+            self.closing_owners.discard(owner)
+
+    def release_idle_lease(self, snapshot, engine_idle=False, finishing_cleanup=False):
         """Release exactly the inspected generation; never clear a newly opened session.
 
         engine_idle is only supplied by the UI while its scheduler is stopped and
@@ -211,6 +233,8 @@ class Store:
         """
         owner = snapshot["owner"]
         with self.guard, self.db:
+            if owner in self.closing_owners and not finishing_cleanup:
+                return False
             current = sorted(r[0] for r in self.db.execute("SELECT resource FROM leases WHERE owner=?", (owner,)))
             if not current or current != snapshot["resources"]:
                 return False
@@ -232,9 +256,18 @@ class Store:
                 self.db.execute("DELETE FROM media_claims WHERE job_id=? AND state='reserved'", (owner,))
             return True
 
-    def save_session(self, profile_id, cdp):
+    def save_session(self, profile_id, cdp, process=None):
+        if not isinstance(process, dict):
+            process = None
         with self.guard, self.db:
-            self.db.execute("INSERT OR REPLACE INTO sessions(profile_id,cdp,opened) VALUES(?,?,?)", (profile_id, cdp, time.time()))
+            previous = self.db.execute("SELECT cdp,process FROM sessions WHERE profile_id=?", (profile_id,)).fetchone()
+            encoded = json.dumps(process) if process else previous[1] if previous and previous[0] == cdp else ""
+            self.db.execute("INSERT OR REPLACE INTO sessions(profile_id,cdp,opened,process) VALUES(?,?,?,?)", (profile_id, cdp, time.time(), encoded))
+
+    def session_process(self, profile_id):
+        with self.guard:
+            row = self.db.execute("SELECT process FROM sessions WHERE profile_id=?", (profile_id,)).fetchone()
+            return json.loads(row[0]) if row and row[0] else None
 
     def session(self, profile_id):
         with self.guard:
@@ -252,6 +285,8 @@ class Store:
                 return False
             leases = list(self.db.execute("SELECT owner FROM leases WHERE resource=?", ("profile:" + profile_id,)))
             for lease in leases:
+                if lease[0] in self.closing_owners:
+                    return False
                 row = self.db.execute("SELECT state FROM jobs WHERE id=?", (lease[0],)).fetchone()
                 if row and row[0] in ("running", "queued", "update_wait"):
                     return False
@@ -477,7 +512,7 @@ class Store:
 
     def resume_jobs(self, run_id):
         with self.guard:
-            return [dict(r) for r in self.db.execute("SELECT * FROM jobs WHERE run_id=? AND state='update_wait' ORDER BY rowid", (run_id,))]
+            return [dict(r) for r in self.db.execute("SELECT * FROM jobs WHERE run_id=? AND state IN ('update_wait','update_close_wait') ORDER BY rowid", (run_id,))]
 
     def checkpoint(self, job_id, progress=None):
         with self.guard:

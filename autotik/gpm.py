@@ -12,6 +12,7 @@ import requests
 from .models import AppError, parse_proxy
 from .cores import running_roots
 from .window import WINDOW_SCALE, window_bounds
+from .processes import capture_process, process_state
 
 
 class GPMError(AppError):
@@ -29,6 +30,7 @@ class GPM:
         if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username:
             raise AppError("Địa chỉ Local API GPM không hợp lệ.")
         self.mode = settings.get("gpm_mode", "auto")
+        self.processes = {}
         self.http = session or requests.Session()
         self.http.trust_env = False
 
@@ -188,6 +190,9 @@ class GPM:
         else:
             params = {"win_pos": position, "win_size": size, "win_scale": WINDOW_SCALE}
         data = self._call("GET", "profiles/start/" + self._id(profile), params=params, timeout=90).get("data") or {}
+        if urlsplit(self.url).hostname in ("localhost", "127.0.0.1", "::1"):
+            pid = data.get("process_id") or (data.get("addition_info") or {}).get("process_id")
+            self.processes[str(profile)] = capture_process(pid)
         address = data.get("remote_debugging_address")
         if not address and mode == "global":
             try:
@@ -202,22 +207,23 @@ class GPM:
             raise AppError("GPM chưa trả địa chỉ CDP; profile có thể đã mở, cần kiểm tra.")
         return address if address.startswith(("http://", "https://")) else "http://" + address
 
-    def close(self, profile, cdp=None):
-        if cdp and self.cdp_state(cdp) == "closed":
+    def close(self, profile, cdp=None, process=None):
+        process = process or self.processes.get(str(profile))
+        if (cdp or process) and self.cdp_state(cdp, process) == "closed":
             return
         self.check_target()
         action = "stop" if self.detect() == "global" else "close"
         try:
             self._call("GET", f"profiles/{action}/" + self._id(profile))
         except GPMError:
-            if cdp and self.cdp_state(cdp) == "closed":
+            if (cdp or process) and self.cdp_state(cdp, process) == "closed":
                 return
             raise
-        if cdp:
+        if cdp or process:
             # GPM can acknowledge a stop before Chrome has actually exited.
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
-                state = self.cdp_state(cdp)
+                state = self.cdp_state(cdp, process)
                 if state == "closed":
                     return
                 if state == "unknown":
@@ -312,7 +318,12 @@ class GPM:
             if any(str(p["id"]) == str(profile) for p in self.profiles()):
                 raise
 
-    def cdp_state(self, cdp):
+    def cdp_state(self, cdp, process=None):
+        state = process_state(process)
+        if state in ("open", "closed"):
+            return state
+        if not cdp:
+            return "unknown"
         try:
             response = self.http.get(cdp.rstrip("/") + "/json/version", timeout=(0.8, 1.2), allow_redirects=False)
             data = response.json()

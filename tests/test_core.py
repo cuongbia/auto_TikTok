@@ -447,6 +447,8 @@ class WorkerTests(unittest.TestCase):
             patch("autotik.engine.reserve_media", return_value=([Path("fixture.mp4")], "caption")),
             patch("autotik.engine.tiktok.upload", side_effect=lambda *args: (self.order.append("upload"), args[-1]())),
             patch("autotik.engine.tiktok.finish_upload", side_effect=lambda *args: self.order.append("settle")),
+            patch("autotik.lifecycle.close_cdp_browser"),
+            patch("autotik.lifecycle.time.sleep"),
         ]
         for p in self.patches:
             p.start()
@@ -503,11 +505,43 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(self.store.leases())
         self.assertIsNotNone(self.store.session("profile1"))
 
-    def test_challenge_keeps_profile_for_manual_work(self):
+    def test_automatic_challenge_closes_profile_and_releases_proxy(self):
         with patch("autotik.engine.tiktok.login", side_effect=NeedsManual("CAPTCHA")):
             self.engine._worker(self.account, self.job, "login", 0)
-        self.gpm.close.assert_not_called()
-        self.assertTrue(self.store.leases())
+        self.gpm.close.assert_called_once()
+        self.assertEqual(self.store.leases(), [])
+        self.assertIsNone(self.store.session("profile1"))
+        self.assertEqual(self.store.db.execute("SELECT state FROM jobs WHERE id=?", (self.job,)).fetchone()[0], "needs_manual")
+
+    def test_preparation_exception_cannot_leak_worker_lease(self):
+        with patch.object(self.engine, "_worker_run", side_effect=AppError("Before browser setup")):
+            self.engine._worker(self.account, self.job, "login", 0)
+        self.assertEqual(self.store.leases(), [])
+        self.assertEqual(self.engine.active_accounts(), set())
+
+    def test_preflight_failure_closes_an_existing_owned_browser_before_unlocking(self):
+        self.store.save_session("profile1", "http://127.0.0.1:12345")
+        self.gpm.verify_proxy.side_effect = AppError("Proxy verification failed")
+        self.engine._worker(self.account, self.job, "full", 0)
+        self.gpm.close.assert_called_once()
+        self.assertEqual(self.store.leases(), [])
+        self.assertIsNone(self.store.session("profile1"))
+
+    def test_gpm_close_failure_uses_cdp_fallback_and_releases_proxy(self):
+        self.gpm.close.side_effect = AppError("GPM API rejected stop")
+        self.gpm.cdp_state.return_value = "closed"
+        self.engine._worker(self.account, self.job, "login", 0)
+        self.assertEqual(self.store.leases(), [])
+        self.assertIsNone(self.store.session("profile1"))
+
+    def test_update_with_pending_shutdown_remains_resumable(self):
+        from autotik.models import UpdateCheckpoint
+        self.gpm.close.side_effect = AppError("Not stopped yet")
+        self.gpm.cdp_state.return_value = "open"
+        with patch("autotik.engine.tiktok.login", side_effect=UpdateCheckpoint("checkpoint")):
+            self.engine._worker(self.account, self.job, "login", 0)
+        self.assertEqual(self.store.db.execute("SELECT state FROM jobs WHERE id=?", (self.job,)).fetchone()[0], "update_close_wait")
+        self.assertIn(self.job, [r["id"] for r in self.store.resume_jobs("")])
 
 
 if __name__ == "__main__":
