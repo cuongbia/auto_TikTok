@@ -11,7 +11,7 @@ import requests
 
 from .models import AppError, parse_proxy
 from .cores import running_roots
-from .window import WINDOW_SCALE, window_bounds
+from .window import Placement, placement
 from .processes import capture_process, process_state
 
 
@@ -180,15 +180,16 @@ class GPM:
     def start(self, profile, slot=0):
         self.check_target()
         mode = self.detect()
-        bounds = window_bounds(slot)
+        tile = slot if isinstance(slot, Placement) else placement(slot, slot + 1)
+        bounds = tile.bounds
         position = f"{bounds['left']},{bounds['top']}"
         size = f"{bounds['width']},{bounds['height']}"
         if mode == "global":
             params = {"window_pos": position, "window_size": size,
-                      "window_scale": WINDOW_SCALE, "remote_debugging_port": 0,
-                      "addition_args": f"--force-device-scale-factor={WINDOW_SCALE}"}
+                      "window_scale": tile.scale, "remote_debugging_port": 0,
+                      "addition_args": f"--force-device-scale-factor={tile.scale}"}
         else:
-            params = {"win_pos": position, "win_size": size, "win_scale": WINDOW_SCALE}
+            params = {"win_pos": position, "win_size": size, "win_scale": tile.scale}
         data = self._call("GET", "profiles/start/" + self._id(profile), params=params, timeout=90).get("data") or {}
         if urlsplit(self.url).hostname in ("localhost", "127.0.0.1", "::1"):
             pid = data.get("process_id") or (data.get("addition_info") or {}).get("process_id")

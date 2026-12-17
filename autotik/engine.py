@@ -14,6 +14,7 @@ from .browser import connect_ready, existing_page, restore_window, browser_proce
 from .models import AppError, Cancelled, NeedsManual, UpdateCheckpoint, parse_proxy
 from . import tiktok
 from .lifecycle import stop_profile
+from .window import placement
 
 CLEANUP_RETRY_SECONDS = 3
 
@@ -104,6 +105,7 @@ class Engine:
         self.account_cancellations = {}
         self.active_account_keys = set()
         self.progress = {}
+        self.window_count = 1
 
     def account_cancellation(self, key):
         with self.account_guard:
@@ -175,6 +177,10 @@ class Engine:
                 self.report(account["key"], "Đang chờ profile/proxy rảnh")
             total = len(pending)
             threads = max(1, int(self.settings["threads"]))
+            # Plan for simultaneously usable profiles, not the length of the queue.
+            locks = [resources_for(a)[1:] for a, _ in pending]
+            self.window_count = max(1, min(threads, len({r[0] for r in locks}),
+                                           len({r[-1] for r in locks})))
             with ThreadPoolExecutor(max_workers=threads) as pool, ThreadPoolExecutor(max_workers=min(8, threads)) as closer:
                 while True:
                     for future in list(active):
@@ -331,17 +337,20 @@ class Engine:
             self.control.boundary()
             report("Đang mở profile GPM")
             attempted_open = True
-            cdp = previous_cdp or gpm.start(account["profile_id"], slot)
+            tile = placement(slot, self.window_count)
+            cdp = previous_cdp or gpm.start(account["profile_id"], tile)
             opened = True
             self.store.save_session(account["profile_id"], cdp, gpm.processes.get(str(account["profile_id"])))
             with sync_playwright() as playwright:
                 browser = connect_ready(playwright.chromium, cdp, self.control, report)
                 identity = browser_process(browser, cdp)
-                if identity:
-                    self.store.save_session(account["profile_id"], cdp, identity)
-                context, page = existing_page(browser)
-                if gpm.detect() == "global":
-                    restore_window(context, page, slot, report)
+                try:
+                    context, page = existing_page(browser)
+                    if gpm.detect() == "global":
+                        restore_window(context, page, tile, report)
+                finally:
+                    if identity:
+                        self.store.save_session(account["profile_id"], cdp, identity)
                 page.set_default_timeout(15000)
                 if mode == "manual":
                     page.goto(tiktok.LOGIN_URL, wait_until="domcontentloaded", timeout=45000)

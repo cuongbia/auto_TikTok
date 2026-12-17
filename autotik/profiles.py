@@ -188,7 +188,7 @@ class Profiles:
                      if str(p["id"]) not in claimed and self._name(p) == a["account_id"]])
                 for a in accounts if not a["profile_id"] and not self.store.profile_deletion_pending(a["account_id"], self.settings["gpm_url"])]
 
-    def open(self, account):
+    def open(self, account, slot=0):
         if not account["profile_id"]:
             raise AppError("Tài khoản chưa có profile. Nhập lại tài khoản để tạo profile.")
         owner = "manual:" + uuid.uuid4().hex
@@ -198,8 +198,16 @@ class Profiles:
         try:
             self.gpm.ready()
             attempted = True
-            cdp = self.gpm.start(account["profile_id"])
-            self.store.save_session(account["profile_id"], cdp, self.gpm.processes.get(str(account["profile_id"])))
+            cdp = self.gpm.start(account["profile_id"], slot)
+            identity = self.gpm.processes.get(str(account["profile_id"]))
+            if not identity and not self.injected_gpm:
+                from .browser import cdp_process
+                try:
+                    identity = cdp_process(cdp)
+                except Exception:
+                    # A missing PID only disables native reflow. Keep the launched profile.
+                    pass
+            self.store.save_session(account["profile_id"], cdp, identity)
             self.store.update(account["key"], status="Profile đang mở")
         except Exception:
             if not attempted:

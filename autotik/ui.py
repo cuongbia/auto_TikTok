@@ -26,6 +26,7 @@ from .theme import stylesheet, SPACE, TOKENS
 from . import __version__
 from .updater import GitHubUpdates, repository, prepare_installer, launch_installer
 from .profiles import Profiles
+from .window import WindowLayout, placement
 from PySide6.QtGui import QPainter, QPen
 
 
@@ -314,6 +315,10 @@ class MainWindow(QMainWindow):
         self.profile_timer = QTimer(self)
         self.profile_timer.timeout.connect(self.monitor_profiles)
         self.profile_timer.start(3000)
+        self.window_layout = WindowLayout()
+        self.layout_timer = QTimer(self)
+        self.layout_timer.timeout.connect(self.arrange_profiles)
+        self.layout_timer.start(1500)
         self.deletion_timer = QTimer(self)
         self.deletion_timer.timeout.connect(self.flush_profile_deletions)
         self.deletion_timer.start(5000)
@@ -372,6 +377,7 @@ class MainWindow(QMainWindow):
         self.table.selectionModel().selectionChanged.connect(self.update_selection_count)
         self.update_selection_count()
         layout.addLayout(self.row(self.run_button, self.pause_button, self.stop_button,
+            button("Xếp lại cửa sổ", lambda: self.arrange_profiles(True)),
             button("Thư mục riêng", self.account_folder)))
         layout.addWidget(label("Chuột phải vào dòng để đổi proxy, xóa profile, chọn quy trình, mở profile, lấy thông tin hoặc đăng nhập.", "subtitle"))
 
@@ -1297,10 +1303,21 @@ class MainWindow(QMainWindow):
         settings = self.collect_settings()
         def apply():
             service = Profiles(self.store, settings)
-            for account in accounts:
+            existing = {s["profile_id"] for s in self.store.sessions()}
+            pending = [a for a in accounts if a["profile_id"] not in existing]
+            count = len(existing) + len(pending)
+            for i, account in enumerate(pending, len(existing)):
                 if not self.store.session(account["profile_id"]):
-                    service.open(account)
+                    service.open(account, placement(i, count))
         self.async_task(apply)
+
+    def arrange_profiles(self, force=False):
+        if self.installing_update or self.closing:
+            return
+        sessions = self.store.sessions()
+        moved = self.window_layout.arrange(sessions, force)
+        if force:
+            self.statusBar().showMessage(f"Đã xếp {moved}/{len(sessions)} cửa sổ Chrome trên màn hình chính.", 4000)
 
     def monitor_profiles(self):
         sessions = self.store.sessions()

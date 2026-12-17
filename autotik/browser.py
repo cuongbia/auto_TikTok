@@ -5,7 +5,7 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 from playwright.sync_api import Error as BrowserError
 from .models import NeedsManual
-from .window import window_bounds
+from .window import Placement, window_bounds
 from .processes import capture_process
 
 
@@ -76,7 +76,9 @@ def restore_window(context, page, slot, report):
         desired = window_bounds(slot)
         session.send("Browser.setWindowBounds", {"windowId": window_id, "bounds": desired})
         actual = session.send("Browser.getWindowBounds", {"windowId": window_id})["bounds"]
-        if any(abs(actual.get(key, -10000) - desired[key]) > 2 for key in desired):
+        # CDP reports DIP. At small launch scales a physical pixel spans several DIP.
+        scale = slot.scale if isinstance(slot, Placement) else 1
+        if any(abs(actual.get(key, -10000) - desired[key]) * scale > 2 for key in desired):
             report("GPM Global chưa áp dụng đúng kích thước cửa sổ Chrome; kiểm tra cửa sổ đang mở.")
     except (BrowserError, KeyError, TypeError):
         report("Không chỉnh được kích thước Chrome qua CDP; đang dùng cấu hình cửa sổ từ GPM.")

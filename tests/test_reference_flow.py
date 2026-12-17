@@ -20,13 +20,14 @@ class AttachTests(unittest.TestCase):
         session = context.new_cdp_session.return_value
         session.send.side_effect = [
             {"windowId": 7, "bounds": {"windowState": "maximized"}}, {}, {},
-            {"bounds": {"left": 420, "top": 300, "width": 900, "height": 720}}]
+            {"bounds": {"left": 900, "top": 720, "width": 900, "height": 720}}]
         report = MagicMock()
-        restore_window(context, page, 4, report)
+        from autotik.window import placement
+        restore_window(context, page, placement(4, 5, (0, 0, 1920, 1040)), report)
         self.assertEqual(session.send.call_args_list[1].args, ("Browser.setWindowBounds", {
             "windowId": 7, "bounds": {"windowState": "normal"}}))
         self.assertEqual(session.send.call_args_list[2].args, ("Browser.setWindowBounds", {
-            "windowId": 7, "bounds": {"left": 420, "top": 300, "width": 900, "height": 720}}))
+            "windowId": 7, "bounds": {"left": 900, "top": 720, "width": 900, "height": 720}}))
         session.detach.assert_called_once()
         page.set_viewport_size.assert_not_called()
         report.assert_not_called()

@@ -208,9 +208,19 @@ class GPMTests(unittest.TestCase):
 
     def test_legacy_window_parameters_are_preserved(self):
         http = Session([Response({"success": True, "data": {"remote_debugging_address": "127.0.0.1:12345"}})])
-        GPM(self.settings("legacy"), http).start("p", slot=4)
+        from autotik.window import placement
+        GPM(self.settings("legacy"), http).start("p", slot=placement(4, 5, (0, 0, 1920, 1040)))
         self.assertEqual(http.calls[0][2]["params"], {
-            "win_pos": "420,300", "win_size": "900,720", "win_scale": 0.7})
+            "win_pos": "900,720", "win_size": "900,720", "win_scale": 0.7})
+
+    def test_twenty_profile_launch(self):
+        from autotik.window import placement
+        http = Session([Response({"success": True, "data": {"remote_debugging_port": 12345}})])
+        GPM(self.settings("global"), http).start("p", placement(19, 20, (0, 0, 1920, 1040)))
+        params = http.calls[0][2]["params"]
+        self.assertEqual(params["window_scale"], 0.36)
+        self.assertEqual(params["addition_args"], "--force-device-scale-factor=0.36")
+        self.assertEqual(params["window_pos"], "4267,2167")
 
     def test_global_close_uses_stop(self):
         http = Session([Response({"success": True})])
