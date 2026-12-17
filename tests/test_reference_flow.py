@@ -4,7 +4,8 @@ import tempfile
 import time
 import unittest
 from unittest.mock import MagicMock, patch
-from autotik.browser import connect_ready, existing_page
+from autotik.browser import connect_ready, existing_page, restore_window
+from playwright.sync_api import Error as BrowserError
 from autotik.engine import Control, Engine, resources_for
 from autotik.media import digest_file, queue_posted_video_cleanup, cleanup_posted_videos
 from autotik.models import DEFAULT_SETTINGS, NeedsManual, Cancelled, parse_account
@@ -14,6 +15,38 @@ from autotik.store import Store
 
 
 class AttachTests(unittest.TestCase):
+    def test_global_restores_maximized_window_before_setting_bounds(self):
+        context, page = MagicMock(), MagicMock()
+        session = context.new_cdp_session.return_value
+        session.send.side_effect = [
+            {"windowId": 7, "bounds": {"windowState": "maximized"}}, {}, {},
+            {"bounds": {"left": 420, "top": 300, "width": 900, "height": 720}}]
+        report = MagicMock()
+        restore_window(context, page, 4, report)
+        self.assertEqual(session.send.call_args_list[1].args, ("Browser.setWindowBounds", {
+            "windowId": 7, "bounds": {"windowState": "normal"}}))
+        self.assertEqual(session.send.call_args_list[2].args, ("Browser.setWindowBounds", {
+            "windowId": 7, "bounds": {"left": 420, "top": 300, "width": 900, "height": 720}}))
+        session.detach.assert_called_once()
+        page.set_viewport_size.assert_not_called()
+        report.assert_not_called()
+
+    def test_unsupported_window_cdp_reports_and_detaches(self):
+        context, page, report = MagicMock(), MagicMock(), MagicMock()
+        session = context.new_cdp_session.return_value
+        session.send.side_effect = BrowserError("unsupported")
+        restore_window(context, page, 0, report)
+        report.assert_called_once()
+        session.detach.assert_called_once()
+
+    def test_ignored_window_bounds_are_reported(self):
+        context, page, report = MagicMock(), MagicMock(), MagicMock()
+        context.new_cdp_session.return_value.send.side_effect = [
+            {"windowId": 7, "bounds": {"windowState": "normal"}}, {},
+            {"bounds": {"left": 0, "top": 0, "width": 1920, "height": 1080}}]
+        restore_window(context, page, 0, report)
+        report.assert_called_once()
+
     def test_account_cancellation_is_local_to_each_worker(self):
         control = Control()
         deleted, other = threading.Event(), threading.Event(); deleted.set()

@@ -202,6 +202,14 @@ class GPMTests(unittest.TestCase):
         self.assertEqual(gpm.start("p"), "http://127.0.0.1:12345")
         self.assertIn("window_pos", http.calls[0][2]["params"])
         self.assertNotIn("win_pos", http.calls[0][2]["params"])
+        self.assertEqual(http.calls[0][2]["params"]["addition_args"], "--force-device-scale-factor=0.7")
+        self.assertEqual(http.calls[0][2]["params"]["window_scale"], 0.7)
+
+    def test_legacy_window_parameters_are_preserved(self):
+        http = Session([Response({"success": True, "data": {"remote_debugging_address": "127.0.0.1:12345"}})])
+        GPM(self.settings("legacy"), http).start("p", slot=4)
+        self.assertEqual(http.calls[0][2]["params"], {
+            "win_pos": "420,300", "win_size": "900,720", "win_scale": 0.7})
 
     def test_global_close_uses_stop(self):
         http = Session([Response({"success": True})])

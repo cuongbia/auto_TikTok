@@ -10,7 +10,7 @@ from playwright.sync_api import sync_playwright
 from .gpm import GPM
 from .media import reserve_media
 from .media import queue_posted_video_cleanup, cleanup_posted_videos
-from .browser import connect_ready, existing_page
+from .browser import connect_ready, existing_page, restore_window
 from .models import AppError, Cancelled, NeedsManual, UpdateCheckpoint, parse_proxy
 from . import tiktok
 
@@ -272,6 +272,8 @@ class Engine:
             with sync_playwright() as playwright:
                 browser = connect_ready(playwright.chromium, cdp, self.control, report)
                 context, page = existing_page(browser)
+                if gpm.detect() == "global":
+                    restore_window(context, page, slot, report)
                 page.set_default_timeout(15000)
                 if mode == "manual":
                     page.goto(tiktok.LOGIN_URL, wait_until="domcontentloaded", timeout=45000)

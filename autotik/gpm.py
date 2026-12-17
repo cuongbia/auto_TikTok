@@ -10,6 +10,7 @@ import requests
 
 from .models import AppError, parse_proxy
 from .cores import running_roots
+from .window import WINDOW_SCALE, window_bounds
 
 
 class GPMError(AppError):
@@ -176,12 +177,15 @@ class GPM:
     def start(self, profile, slot=0):
         self.check_target()
         mode = self.detect()
+        bounds = window_bounds(slot)
+        position = f"{bounds['left']},{bounds['top']}"
+        size = f"{bounds['width']},{bounds['height']}"
         if mode == "global":
-            params = {"window_pos": f"{(slot % 3) * 420},{(slot // 3) * 300}",
-                      "window_size": "900,720", "window_scale": 0.7, "remote_debugging_port": 0}
+            params = {"window_pos": position, "window_size": size,
+                      "window_scale": WINDOW_SCALE, "remote_debugging_port": 0,
+                      "addition_args": f"--force-device-scale-factor={WINDOW_SCALE}"}
         else:
-            params = {"win_pos": f"{(slot % 3) * 420},{(slot // 3) * 300}",
-                      "win_size": "900,720", "win_scale": 0.7}
+            params = {"win_pos": position, "win_size": size, "win_scale": WINDOW_SCALE}
         data = self._call("GET", "profiles/start/" + self._id(profile), params=params, timeout=90).get("data") or {}
         address = data.get("remote_debugging_address")
         if not address and mode == "global":

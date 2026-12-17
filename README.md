@@ -1,5 +1,7 @@
 # auto_TikTok
 
+Phiên bản 0.4.1: sửa cửa sổ Chrome mở quá lớn trên GPM Global v1. Ép scale 70% lúc khởi động và đưa cửa sổ về trạng thái thường, kích thước 900×720 DIP qua CDP. Sau khi cập nhật, dừng profile bằng app rồi mở lại để tham số scale có hiệu lực; phiên Chrome đang mở chỉ được chỉnh kích thước. Nếu core không hỗ trợ chỉnh cửa sổ, app ghi thông báo trong nhật ký.
+
 Phiên bản 0.4.0: chuyển luồng đăng nhập/đăng video theo app tham khảo, giữ nguyên caption, xóa video sau khi xác nhận đăng thành công. Xóa tài khoản chỉ hỏi Có/Không, không yêu cầu khôi phục liên kết. Giao diện gồm Tài khoản, Quy trình, Nội dung đăng, Lịch sử và Cài đặt.
 
 Repository: https://github.com/cuongbia/auto_TikTok

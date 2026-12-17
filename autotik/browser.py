@@ -5,6 +5,36 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 from playwright.sync_api import Error as BrowserError
 from .models import NeedsManual
+from .window import window_bounds
+
+
+def restore_window(context, page, slot, report):
+    """Correct Global cores that restore old/maximized bounds despite start params.
+
+    Keep the native viewport and profile fingerprint; only resize the OS window.
+    Scale itself is set on launch, not through page zoom/emulation.
+    """
+    session = None
+    try:
+        session = context.new_cdp_session(page)
+        window = session.send("Browser.getWindowForTarget")
+        window_id = window["windowId"]
+        if window.get("bounds", {}).get("windowState") != "normal":
+            session.send("Browser.setWindowBounds", {"windowId": window_id,
+                         "bounds": {"windowState": "normal"}})
+        desired = window_bounds(slot)
+        session.send("Browser.setWindowBounds", {"windowId": window_id, "bounds": desired})
+        actual = session.send("Browser.getWindowBounds", {"windowId": window_id})["bounds"]
+        if any(abs(actual.get(key, -10000) - desired[key]) > 2 for key in desired):
+            report("GPM Global chưa áp dụng đúng kích thước cửa sổ Chrome; kiểm tra cửa sổ đang mở.")
+    except (BrowserError, KeyError, TypeError):
+        report("Không chỉnh được kích thước Chrome qua CDP; đang dùng cấu hình cửa sổ từ GPM.")
+    finally:
+        if session is not None:
+            try:
+                session.detach()
+            except BrowserError:
+                pass
 
 
 def browser_socket(endpoint):

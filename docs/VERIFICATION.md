@@ -1,4 +1,6 @@
-# Kiểm chứng bản 0.4.0
+# Kiểm chứng bản 0.4.1
+
+Ngày 17/12/2026: toàn bộ 149 kiểm tra hồi quy đã qua. Kiểm thử Chrome cục bộ với `--force-device-scale-factor=0.7` và CDP xác nhận devicePixelRatio ≈ 0.7, cửa sổ ở trạng thái normal, kích thước 900×720 DIP. Chưa xác nhận hiển thị trên máy GPM Global v1 bị lỗi. Các kết quả của bản 0.4.0 bên dưới được giữ làm lịch sử kiểm chứng.
 
 Ngày báo cáo: 16/12/2026.
 
