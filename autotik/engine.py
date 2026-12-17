@@ -144,7 +144,6 @@ class Engine:
 
     def report(self, key, text):
         self.store.update(key, status=text)
-        self.store.event(key, text)
         self.notify(key, text)
 
     def start(self, accounts, mode):
@@ -356,7 +355,8 @@ class Engine:
                         info = dict(account.get("info", {}), **identity)
                         self.store.update(key, info=info)
                     completed("login")
-                else:
+                elif mode != "upload" and not (mode == "full" and "interact" in done):
+                    # Upload checks the Studio session directly, without relying on feed icons.
                     tiktok.require_login(page, self.control)
                 self.control.boundary()
                 if mode in ("interact", "full") and "interact" not in done:
@@ -406,6 +406,7 @@ class Engine:
                 except AppError as exc:
                     if mode == "info":
                         raise
+                    self.store.record_error(key, "info", str(exc))
                     report("Tác vụ xong; " + str(exc))
             report("Hoàn tất")
             self.store.job(job, "completed")
@@ -439,6 +440,7 @@ class Engine:
                     identity = gpm.processes.get(str(account["profile_id"]))
                     if not self.store.session(account["profile_id"]) and isinstance(identity, dict):
                         self.store.save_session(account["profile_id"], cdp or "", identity)
+                    self.store.record_error(key, "close", "Chưa xác nhận đóng Chrome, đang thử lại")
                     report("Chưa xác nhận đóng Chrome; đang tự thử đóng lại, giữ nguyên các profile chờ")
                     if yielded:
                         self.store.job(job, "update_close_wait", "Đang tự đóng profile trước cập nhật")
@@ -447,4 +449,4 @@ class Engine:
             try:
                 cleanup_posted_videos(self.store, report)
             except Exception:
-                self.store.event(key, "Chưa dọn được video đã đăng; giữ yêu cầu để kiểm tra lại")
+                self.store.record_error(key, "cleanup", "Chưa dọn được video đã đăng; giữ yêu cầu để kiểm tra lại")

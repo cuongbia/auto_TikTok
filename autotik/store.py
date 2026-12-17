@@ -38,6 +38,8 @@ class Store:
                 detail TEXT DEFAULT '', created TEXT DEFAULT CURRENT_TIMESTAMP, updated TEXT DEFAULT CURRENT_TIMESTAMP);
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, account_key TEXT, message TEXT,
                 created TEXT DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE IF NOT EXISTS errors(id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT,
+                mode TEXT, message TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP);
             CREATE TABLE IF NOT EXISTS media_claims(digest TEXT, account_key TEXT, state TEXT,
                 job_id TEXT, path TEXT, caption TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY(digest,account_key));
@@ -71,6 +73,10 @@ class Store:
         self.db.execute("DELETE FROM media_claims WHERE state='reserved' AND job_id IN (SELECT id FROM jobs WHERE state='interrupted')")
         self.db.execute("UPDATE media_cleanup SET state='pending' WHERE state='working'")
         self.db.execute("UPDATE profile_deletions SET state='pending' WHERE state='working'")
+        if self.db.execute("INSERT OR IGNORE INTO schema_migrations(name) VALUES('error_history_v1')").rowcount:
+            self.db.execute("""INSERT INTO errors(account_id,mode,message,created)
+                SELECT a.account_id,j.mode,j.detail,j.updated FROM jobs j LEFT JOIN accounts a ON a.key=j.account_key
+                WHERE j.state IN ('failed','needs_manual','uncertain') AND j.detail!='' ORDER BY j.updated""")
         self.db.commit()
         self._migrate_proxy_identity()
         bootstrap = self.path.parent / "mail-bootstrap.enc"
@@ -390,6 +396,10 @@ class Store:
 
     def profile_deletion_result(self, request_id, done, error=""):
         with self.guard, self.db:
+            if not done and error:
+                self.db.execute("""INSERT INTO errors(account_id,mode,message)
+                    SELECT account_id,'delete',? FROM profile_deletions WHERE id=? AND last_error!=?""",
+                    (error, request_id, error))
             self.db.execute("UPDATE profile_deletions SET state=?,last_error=?,next_try=? WHERE id=?",
                             ("done" if done else "pending", error, 0 if done else time.time()+15, request_id))
             if done:
@@ -471,16 +481,29 @@ class Store:
 
     def job(self, job_id, state, detail=""):
         with self.guard, self.db:
+            if state in ("failed", "needs_manual", "uncertain"):
+                self.db.execute("""INSERT INTO errors(account_id,mode,message)
+                    SELECT a.account_id,j.mode,? FROM jobs j LEFT JOIN accounts a ON a.key=j.account_key
+                    WHERE j.id=? AND (j.state!=? OR j.detail!=?)""",
+                    (detail or "Tác vụ gặp lỗi", job_id, state, detail))
             self.db.execute("UPDATE jobs SET state=?,detail=?,updated=CURRENT_TIMESTAMP WHERE id=?", (state, detail, job_id))
 
-    def event(self, key, message):
+    def record_error(self, key, mode, message):
         with self.guard, self.db:
-            self.db.execute("INSERT INTO events(account_key,message) VALUES(?,?)", (key, message))
+            self.db.execute("""INSERT INTO errors(account_id,mode,message)
+                VALUES((SELECT account_id FROM accounts WHERE key=?),?,?)""", (key, mode, message))
 
-    def events(self):
+    def errors(self):
         with self.guard:
-            return [dict(r) for r in self.db.execute("""SELECT e.created,a.account_id,e.message FROM events e
-                LEFT JOIN accounts a ON e.account_key=a.key ORDER BY e.id DESC LIMIT 500""")]
+            return [dict(r) for r in self.db.execute("""SELECT id,datetime(created,'localtime') AS created,
+                account_id,mode,message FROM errors ORDER BY id DESC LIMIT 500""")]
+
+    def delete_errors(self, ids, *, all_through=None):
+        with self.guard, self.db:
+            if all_through is not None:
+                self.db.execute("DELETE FROM errors WHERE id<=?", (all_through,))
+            else:
+                self.db.executemany("DELETE FROM errors WHERE id=?", [(i,) for i in ids])
 
     def claim_media(self, digest, account_key, job_id, path, caption, shared):
         import os
@@ -523,6 +546,10 @@ class Store:
 
     def cleanup_result(self, record, state, error=""):
         with self.guard, self.db:
+            if error:
+                self.db.execute("""INSERT INTO errors(mode,message)
+                    SELECT 'cleanup',? FROM media_cleanup WHERE digest=? AND path=? AND last_error!=?""",
+                    (error, record["digest"], record["path"], error))
             self.db.execute("UPDATE media_cleanup SET state=?,last_error=?,not_before=CASE WHEN ?='pending' THEN ? ELSE not_before END WHERE digest=? AND path=?",
                             (state, error, state, time.time()+30, record["digest"], record["path"]))
 

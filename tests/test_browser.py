@@ -219,6 +219,29 @@ class BrowserTests(unittest.TestCase):
         with self.assertRaisesRegex(NeedsManual, "API key"):
             tiktok.login(self.page, account, dict(DEFAULT_SETTINGS, mail_api_key=""), self.control, lambda _: None)
 
+    def test_studio_session_recovers_after_delayed_login_screen_without_avatar(self):
+        self.timeout_patch.stop()
+        self.upload_html = """<input type="password"><script>
+        setTimeout(()=>document.body.innerHTML=`<input type=file accept="video/mp4">
+        <div contenteditable="true"></div><button data-e2e="post_video_button"
+        onclick="document.body.innerHTML='Your video has been published'">Post</button>`,11000)
+        </script>"""
+        submitted = []
+        with tempfile.TemporaryDirectory() as root:
+            file = Path(root) / "demo.mp4"
+            file.write_bytes(b"fixture")
+            tiktok.upload(self.page, [file], "Caption", "video", self.control,
+                          lambda _: None, lambda: submitted.append(True))
+        self.assertEqual(submitted, [True])
+
+    def test_studio_login_blocks_file_input_even_with_session_cookie(self):
+        self.context.add_cookies([dict(name="sessionid", value="stale", url="https://www.tiktok.com")])
+        self.upload_html = '<input type="password"><input type="file" accept="video/mp4">'
+        with self.assertRaisesRegex(NeedsManual, "yêu cầu đăng nhập"):
+            tiktok.upload(self.page, [Path("demo.mp4")], "", "video", self.control,
+                          lambda _: None, lambda: self.fail("submitted"))
+        self.assertEqual(self.page.locator("input[type=file]").evaluate("el=>el.files.length"), 0)
+
     def test_upload_confirms_only_after_submit(self):
         self.upload_html = """<input type='file' accept='video/mp4'>
         <div contenteditable='true' role='textbox'></div>

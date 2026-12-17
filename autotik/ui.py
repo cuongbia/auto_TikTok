@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QFrame, QHBox
     QFormLayout, QLabel, QPushButton, QStackedWidget, QTableView, QAbstractItemView, QHeaderView,
     QLineEdit, QPlainTextEdit, QSpinBox, QComboBox, QCheckBox, QFileDialog, QMessageBox, QDialog,
     QDialogButtonBox, QGroupBox, QScrollArea, QInputDialog, QSplitter, QMenu, QStyledItemDelegate,
-    QStyleOptionButton, QStyle)
+    QStyleOptionButton, QStyle, QTableWidget, QTableWidgetItem)
 from concurrent.futures import ThreadPoolExecutor
 
 from .engine import Engine, resources_for
@@ -479,11 +479,24 @@ class MainWindow(QMainWindow):
         layout.addWidget(label("Định dạng: IP:Port:tk:mk|link xoay. GPM chỉ nhận phần trước dấu |. Chọn tài khoản ở trang Tài khoản trước khi gán.", "subtitle"))
 
     def history_page(self, layout):
-        layout.addWidget(label("Lịch sử tác vụ và file đã giữ chỗ/gửi đăng. Kết quả chưa rõ được giữ lại để tránh đăng trùng.", "subtitle"))
-        layout.addLayout(self.row(button("Làm mới lịch sử", self.refresh_history),
+        self.history_label = label("Lịch sử lỗi", "subtitle")
+        layout.addWidget(self.history_label)
+        layout.addLayout(self.row(button("Làm mới", self.refresh_history),
+                                  button("Xóa lỗi đã chọn", lambda: self.delete_history(False)),
+                                  button("Xóa tất cả lỗi", lambda: self.delete_history(True)),
                                   button("Xử lý bài chưa rõ kết quả", self.resolve_media)))
-        self.history = QPlainTextEdit()
-        self.history.setReadOnly(True)
+        self.history = QTableWidget(0, 4)
+        self.history.setHorizontalHeaderLabels(["Thời gian", "Tài khoản", "Tác vụ", "Nội dung lỗi"])
+        self.history.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.history.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.history.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.history.horizontalHeader().setStretchLastSection(True)
+        for column, width in enumerate((165, 135, 130)):
+            self.history.setColumnWidth(column, width)
+        self.history_ids = None
+        self.history_timer = QTimer(self)
+        self.history_timer.timeout.connect(lambda: self.refresh_history() if self.history.isVisible() else None)
+        self.history_timer.start(1000)
         layout.addWidget(self.history, 1)
 
     def settings_page(self, layout):
@@ -616,6 +629,7 @@ class MainWindow(QMainWindow):
         self.model.layoutChanged.emit()
 
     def error(self, message):
+        self.store.record_error(None, "app", message)
         QMessageBox.warning(self, "auto_TikTok", message)
 
     def async_task(self, fn, result=None, mutate=False, error_handler=None):
@@ -964,7 +978,7 @@ class MainWindow(QMainWindow):
         self.stop_button.setEnabled(False)
         self.run_button.setEnabled(True)
         self.refresh()
-        self.statusBar().showMessage("Lượt chạy kết thúc. Xem kết quả từng profile trên bảng và Lịch sử.")
+        self.statusBar().showMessage("Lượt chạy kết thúc. Xem kết quả trên bảng tài khoản và lỗi trong Lịch sử.")
         if self.update_pending and self.downloaded_update:
             QTimer.singleShot(100, self.finish_update)
 
@@ -1060,11 +1074,46 @@ class MainWindow(QMainWindow):
             self.error(str(exc) if isinstance(exc, AppError) else "Không ghi được file xuất.")
 
     def refresh_history(self):
-        events = self.store.events()
-        media = self.store.media_history()
-        lines = ["TÁC VỤ"] + [f"{r['created']} UTC | {r['account_id'] or '--'} | {r['message']}" for r in events]
-        lines += ["", "NỘI DUNG"] + [f"{r['created']} UTC | {r['state']} | {Path(r['path']).name} | {r['caption']}" for r in media]
-        self.history.setPlainText("\n".join(lines))
+        rows = self.store.errors()
+        ids = [r["id"] for r in rows]
+        if ids == self.history_ids:
+            return
+        selected = self.selected_errors()
+        self.history_ids = ids
+        self.history_label.setText("500 lỗi gần nhất" if len(ids) == 500 else
+                                   f"Lịch sử lỗi ({len(ids)})" if ids else "Chưa ghi nhận lỗi")
+        modes = {"upload": "Đăng bài", "login": "Đăng nhập", "interact": "Tương tác",
+                 "full": "Toàn bộ", "info": "Lấy thông tin", "app": "Ứng dụng",
+                 "cleanup": "Dọn video", "delete": "Xóa profile", "close": "Đóng Chrome",
+                 "manual": "Thủ công"}
+        self.history.clearSelection()
+        self.history.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            for j, value in enumerate((r["created"], r["account_id"] or "—",
+                                       modes.get(r["mode"], r["mode"]), r["message"])):
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                self.history.setItem(i, j, item)
+                if r["id"] in selected:
+                    item.setSelected(True)
+        self.history.resizeRowsToContents()
+
+    def selected_errors(self):
+        return {self.history_ids[index.row()] for index in self.history.selectionModel().selectedRows()}
+
+    def delete_history(self, clear_all):
+        if not self.history_ids:
+            return
+        selected = self.selected_errors()
+        if not clear_all and not selected:
+            self.statusBar().showMessage("Chọn dòng lỗi cần xóa.", 3000)
+            return
+        cutoff = self.history_ids[0] if clear_all else None
+        question = "Xóa tất cả lỗi trong lịch sử?" if clear_all else f"Xóa {len(selected)} lỗi đã chọn?"
+        if QMessageBox.question(self, "Xóa lịch sử lỗi", question,
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self.store.delete_errors(selected, all_through=cutoff)
+            self.refresh_history()
 
     def resolve_media(self):
         try:

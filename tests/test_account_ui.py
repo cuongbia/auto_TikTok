@@ -39,6 +39,36 @@ class AccountUITests(unittest.TestCase):
         self.store.close()
         self.temp.cleanup()
 
+    def test_error_history_selection_clear_and_new_errors_during_confirmation(self):
+        a = self.store.accounts()[0]
+        key = a["key"]
+        job = self.store.new_job(key, "upload")
+        self.store.job(job, "running")
+        self.store.job(job, "completed")
+        self.store.job(self.store.new_job(key, "manual"), "cancelled", "Stopped")
+        self.assertFalse(self.store.errors())
+        self.store.claim_media("digest", key, job, "demo.mp4", "private caption", False)
+        self.store.media_state(job, "submitted")
+        for state in ("failed", "needs_manual", "uncertain"):
+            failed = self.store.new_job(key, "upload")
+            self.store.job(failed, state, state)
+            self.store.job(failed, state, state)
+        w = self.window
+        w.navigate(3)
+        self.assertEqual(w.history.rowCount(), 3)
+        self.assertEqual(w.history.item(0, 1).text(), a["account_id"])
+        w.history.selectRow(1)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            w.delete_history(False)
+        self.assertEqual([r["message"] for r in self.store.errors()], ["uncertain", "failed"])
+        def confirm(*args):
+            self.store.record_error(key, "info", "new error")
+            return QMessageBox.Yes
+        with patch.object(QMessageBox, "question", side_effect=confirm):
+            w.delete_history(True)
+        self.assertEqual([r["message"] for r in self.store.errors()], ["new error"])
+        self.assertEqual(self.store.job_media(job)[0]["state"], "submitted")
+
     def test_removed_navigation_and_toolbar_and_secret_fields(self):
         self.assertEqual(self.window.stack.count(), 5)
         self.assertNotIn("Profile và Proxy", [b.text() for b in self.window.nav])

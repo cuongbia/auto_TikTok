@@ -1,7 +1,8 @@
 """Reference Studio flow: file/frame/CDP, caption, Post, Post now, content page."""
 import re
+import time
 from urllib.parse import urlsplit
-from playwright.sync_api import Error as BrowserError
+from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
 from . import tiktok as web
 from .models import NeedsManual
 
@@ -27,9 +28,21 @@ def content_page(page):
     return parsed.hostname in ("www.tiktok.com", "tiktok.com") and parsed.path.startswith("/tiktokstudio/content")
 
 
+def login_required(page):
+    path = urlsplit(page.url).path.lower()
+    return ("/login" in path or "2sv" in path or
+            any(web.visible(frame, ["input[type='password']", "input[autocomplete='one-time-code']",
+                                    "[data-e2e='login-modal']"]) for frame in scopes(page)))
+
+
 def check_login(page):
-    if "/login" in urlsplit(page.url).path.lower():
-        raise NeedsManual("TikTok Studio chuyển về đăng nhập; giữ profile để đăng nhập lại.")
+    if login_required(page):
+        raise NeedsManual("TikTok Studio yêu cầu đăng nhập hoặc xác minh. Kiểm tra lại profile.")
+
+
+def studio_page(page):
+    url = urlsplit(page.url)
+    return url.scheme == "https" and url.hostname in ("www.tiktok.com", "tiktok.com") and url.path.startswith("/tiktokstudio/")
 
 
 def next_popup(page):
@@ -172,19 +185,36 @@ def success(page, baseline):
 
 
 def upload(page, files, caption, kind, control, report, on_submit):
-    report("[75%] Mở TikTok Studio Tải lên như app tham khảo")
-    page.goto(STUDIO_UPLOAD_URL, wait_until="domcontentloaded", timeout=45000)
+    report("[75%] Mở TikTok Studio để kiểm tra phiên đăng nhập")
+    try:
+        page.goto(STUDIO_UPLOAD_URL, wait_until="commit", timeout=60000)
+    except BrowserTimeout:
+        raise NeedsManual("TikTok Studio không phản hồi sau 60 giây. Kiểm tra kết nối hoặc proxy.") from None
     if kind == "photo":
+        page.wait_for_load_state("domcontentloaded", timeout=60000)
         photos = web.visible(page, ["button:has-text('Upload photos')", "button:has-text('Tải ảnh lên')",
                                     "[role='tab']:has-text('Photo')", "[role='tab']:has-text('Ảnh')"])
         if photos:
             photos.click()
-    report("[78%] Chờ ô tải nội dung; kiểm tra trang chính và iframe")
+    report("[78%] Chờ ô tải nội dung trên Studio (tối đa 60 giây)")
+    login_since = None
     def find_input():
-        check_login(page)
+        nonlocal login_since
+        if login_required(page):
+            if login_since is None:
+                login_since = time.monotonic()
+            if time.monotonic() - login_since >= 15:
+                check_login(page)
+            return None
+        login_since = None
+        if not studio_page(page):
+            return None
         dismiss_popups(page, control)
         return file_target(page, kind)
-    target = web.wait_for(page, find_input, control, 35)
+    target = web.wait_for(page, find_input, control, 60)
+    check_login(page)
+    if not studio_page(page):
+        raise NeedsManual("Không mở được trang tải lên của TikTok Studio. Chưa gửi file.")
     if not target:
         if kind == "photo":
             raise NeedsManual("Giao diện này chưa có ô tải ảnh; không chuyển ảnh thành video.")
@@ -193,7 +223,7 @@ def upload(page, files, caption, kind, control, report, on_submit):
         except BrowserError:
             loaded = False
         if not loaded:
-            raise NeedsManual("Không tìm thấy ô tải video sau 35 giây. Kiểm tra Studio/proxy trong profile.")
+            raise NeedsManual("Studio chưa hiện ô tải video sau 60 giây. Kiểm tra kết nối và giao diện Studio.")
     else:
         frame, element = target
         if len(files) > 1 and element.get_attribute("multiple") is None:
