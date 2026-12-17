@@ -1,4 +1,8 @@
-# Kiểm chứng bản 0.4.3
+# Kiểm chứng bản 0.4.4
+
+Ngày 17/12/2026: 181 kiểm tra đã qua (52 profile, 27 UI, 102 core/browser/reference/update). Kiểm tra gỡ đồng thời khóa profile/proxy mất phiên; CDP không rõ chỉ được gỡ sau xác nhận; CDP còn mở và worker đang chạy vẫn được giữ. Kiểm tra phiên hoặc nhóm khóa vừa thay đổi không bị gỡ bởi kết quả kiểm tra cũ. Lượt chạy đã dừng giữ checkpoint và bài đã gửi, giải phóng giữ chỗ nội dung chưa gửi. UI chặn gỡ khóa khi đang chạy, kiểm tra lại sau hộp xác nhận và hoãn tự tiếp tục khi đang xử lý.
+
+## Lịch sử 0.4.3
 
 Toàn bộ 168 kiểm tra đã qua: 44 profile, 22 UI và 102 core/browser/reference/update.
 

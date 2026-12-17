@@ -185,6 +185,53 @@ class Store:
         with self.guard:
             return [dict(r) for r in self.db.execute("SELECT * FROM leases")]
 
+    def lease_snapshots(self):
+        with self.guard:
+            groups = {}
+            for row in self.db.execute("SELECT * FROM leases"):
+                groups.setdefault(row["owner"], []).append(row["resource"])
+            result = []
+            for owner, resources in groups.items():
+                profiles = [r[8:] for r in resources if r.startswith("profile:")]
+                sessions = []
+                for pid in profiles:
+                    row = self.db.execute("SELECT * FROM sessions WHERE profile_id=?", (pid,)).fetchone()
+                    if row:
+                        sessions.append(dict(row))
+                job = self.db.execute("SELECT state FROM jobs WHERE id=?", (owner,)).fetchone()
+                result.append({"owner": owner, "resources": sorted(resources), "sessions": sessions,
+                               "active": bool(job and job[0] in ("running", "queued", "update_wait"))})
+            return result
+
+    def release_idle_lease(self, snapshot, engine_idle=False):
+        """Release exactly the inspected generation; never clear a newly opened session.
+
+        engine_idle is only supplied by the UI while its scheduler is stopped and
+        starting another run is blocked by the foreground task.
+        """
+        owner = snapshot["owner"]
+        with self.guard, self.db:
+            current = sorted(r[0] for r in self.db.execute("SELECT resource FROM leases WHERE owner=?", (owner,)))
+            if not current or current != snapshot["resources"]:
+                return False
+            job = self.db.execute("SELECT state FROM jobs WHERE id=?", (owner,)).fetchone()
+            if not engine_idle and job and job[0] in ("running", "queued", "update_wait"):
+                return False
+            profiles = [r[8:] for r in current if r.startswith("profile:")]
+            expected = {s["profile_id"]: s for s in snapshot["sessions"]}
+            for pid in profiles:
+                row = self.db.execute("SELECT * FROM sessions WHERE profile_id=?", (pid,)).fetchone()
+                if (dict(row) if row else None) != expected.get(pid):
+                    return False
+            self.db.execute("DELETE FROM leases WHERE owner=?", (owner,))
+            for pid in profiles:
+                self.db.execute("DELETE FROM sessions WHERE profile_id=?", (pid,))
+                self.db.execute("UPDATE accounts SET status='Đã gỡ khóa phiên cũ' WHERE profile_id=?", (pid,))
+            if job and job[0] in ("running", "queued"):
+                self.db.execute("UPDATE jobs SET state='interrupted',detail='Đã gỡ khóa phiên cũ khi lượt chạy đã dừng' WHERE id=?", (owner,))
+                self.db.execute("DELETE FROM media_claims WHERE job_id=? AND state='reserved'", (owner,))
+            return True
+
     def save_session(self, profile_id, cdp):
         with self.guard, self.db:
             self.db.execute("INSERT OR REPLACE INTO sessions(profile_id,cdp,opened) VALUES(?,?,?)", (profile_id, cdp, time.time()))

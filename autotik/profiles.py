@@ -1,6 +1,7 @@
 """Account/profile lifecycle shared by table buttons and context actions."""
 import uuid
 import json
+from concurrent.futures import ThreadPoolExecutor
 from .engine import resources_for
 from .gpm import GPM
 from .models import AppError, parse_proxy
@@ -16,6 +17,32 @@ class Profiles:
         self.store.import_accounts(credentials)
         emails = {c.email.lower() for c in credentials}
         return self.ensure_profiles([a for a in self.store.accounts() if a["email"].lower() in emails])
+
+    def reconcile_leases(self, confirmed_closed=False, engine_idle=False):
+        result = {"released": 0, "kept": 0}
+        snapshots = self.store.lease_snapshots()
+        endpoints = {s["cdp"] for item in snapshots if not item["active"] or engine_idle for s in item["sessions"]}
+        def inspect(cdp):
+            client = self.gpm if self.injected_gpm else GPM(self.settings)
+            return cdp, client.cdp_state(cdp)
+        # Old machines can leave many unreachable addresses; avoid serial timeouts.
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            observed = dict(pool.map(inspect, endpoints))
+        for snapshot in snapshots:
+            if snapshot["active"] and not engine_idle:
+                result["kept"] += 1
+                continue
+            profiles = [r[8:] for r in snapshot["resources"] if r.startswith("profile:")]
+            states = [observed[s["cdp"]] for s in snapshot["sessions"]]
+            unknown = len(snapshot["sessions"]) != len(profiles) or any(s != "closed" for s in states)
+            if "open" in states or (unknown and not confirmed_closed):
+                result["kept"] += 1
+                continue
+            if self.store.release_idle_lease(snapshot, engine_idle=engine_idle):
+                result["released"] += 1
+            else:
+                result["kept"] += 1
+        return result
 
     def ensure_profiles(self, accounts):
         self.gpm.ready()

@@ -1,5 +1,7 @@
 # auto_TikTok
 
+Phiên bản 0.4.4: thêm nút **Gỡ khóa cũ** trên trang Tài khoản. Khi đã đóng các profile, bấm nút và xác nhận để giải phóng khóa profile/proxy của phiên bị mất thông tin hoặc lượt chạy cũ đã dừng. App kiểm tra CDP, giữ phiên xác nhận còn mở, kiểm tra lại phiên trước khi gỡ và giữ checkpoint. Khóa chỉ còn proxy được tự dọn khi không có lượt chạy. Thông báo bị giữ khóa có hướng dẫn dùng nút khôi phục này.
+
 Phiên bản 0.4.3: hiển thị tiến độ xóa dạng `2/100 — tên profile (ID)`, phân biệt đối chiếu, đang xóa, đã xóa và chờ thử lại. Khi danh sách GPM xác nhận profile không còn, yêu cầu xóa được hoàn tất; phiên CDP cũ không giữ yêu cầu xóa treo. Danh sách GPM được dùng chung trong một lượt xử lý cùng cấu hình, tránh đọc lại cho từng dòng đã mất. Dọn video dùng nhãn riêng; loading kết thúc sau mỗi lượt, không giữ khi đang chờ thử lại.
 
 Phiên bản 0.4.2: thêm ô API key 1Mail có che ký tự và nút Kiểm tra mail trong Cài đặt. Trên máy mới, nhập key rồi Lưu cài đặt; key được lưu mã hóa trên máy, không nằm trong bản GitHub. Chọn một tài khoản để kiểm tra khả năng đọc hộp thư trước khi đăng nhập. Nút Mở/Đóng dựa trên phiên trình duyệt; nhận diện Chrome đã tắt trên Windows và dọn phiên/khóa proxy sau khi xác nhận. Thêm spinner khi xử lý/xóa/cập nhật, khóa giao diện trong lúc thao tác; khi đang chạy tự động vẫn có nút Dừng lượt chạy.

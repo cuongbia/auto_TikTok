@@ -82,6 +82,75 @@ class ProfileTests(unittest.TestCase):
         self.assertIsNone(self.store.session("p1"))
         self.assertEqual(self.store.leases(), [])
 
+    def test_confirmed_recovery_releases_profile_and_proxy_without_session(self):
+        account = self.account()
+        self.store.acquire(resources_for(account), "manual:old")
+        self.assertEqual(self.service.reconcile_leases(), {"released": 0, "kept": 1})
+        self.assertEqual(self.service.reconcile_leases(confirmed_closed=True, engine_idle=True), {"released": 1, "kept": 0})
+        self.assertEqual(self.store.leases(), [])
+        self.assertIsNotNone(self.store.account(account["key"]))
+
+    def test_recovery_keeps_confirmed_open_browser_even_after_confirmation(self):
+        account = self.account()
+        self.store.acquire(resources_for(account), "manual:old")
+        self.store.save_session("p1", "http://127.0.0.1:12345")
+        self.gpm.cdp_state.return_value = "open"
+        self.assertEqual(self.service.reconcile_leases(True, True), {"released": 0, "kept": 1})
+        self.assertTrue(self.store.leases())
+
+    def test_recovery_automatically_clears_confirmed_closed_browser(self):
+        account = self.account()
+        self.store.acquire(resources_for(account), "manual:old")
+        self.store.save_session("p1", "http://127.0.0.1:12345")
+        self.gpm.cdp_state.return_value = "closed"
+        self.assertEqual(self.service.reconcile_leases(), {"released": 1, "kept": 0})
+        self.assertIsNone(self.store.session("p1"))
+
+    def test_unknown_cdp_requires_confirmation_before_recovery(self):
+        account = self.account()
+        self.store.acquire(resources_for(account), "manual:old")
+        self.store.save_session("p1", "http://127.0.0.1:12345")
+        self.gpm.cdp_state.return_value = "unknown"
+        self.assertEqual(self.service.reconcile_leases(), {"released": 0, "kept": 1})
+        self.assertEqual(self.service.reconcile_leases(True, True), {"released": 1, "kept": 0})
+
+    def test_automatic_recovery_never_releases_active_job(self):
+        account = self.account()
+        job = self.store.new_job(account["key"], "upload")
+        self.store.job(job, "running")
+        self.store.acquire(resources_for(account), job)
+        self.assertEqual(self.service.reconcile_leases(True), {"released": 0, "kept": 1})
+
+    def test_explicit_idle_recovery_retains_checkpoint_and_interrupts_stale_job(self):
+        account = self.account()
+        job = self.store.new_job(account["key"], "upload")
+        self.store.job(job, "running")
+        self.store.checkpoint(job, {"done": ["login"]})
+        self.store.claim_media("reserved", account["key"], job, "a.mp4", "", True)
+        self.store.claim_media("sent", account["key"], job, "b.mp4", "", True)
+        with self.store.db:
+            self.store.db.execute("UPDATE media_claims SET state='submitted' WHERE digest='sent'")
+        self.store.acquire(resources_for(account), job)
+        self.assertEqual(self.service.reconcile_leases(True, True)["released"], 1)
+        self.assertEqual(self.store.checkpoint(job), {"done": ["login"]})
+        self.assertEqual([(r["digest"], r["state"]) for r in self.store.media_history()], [("sent", "submitted")])
+        self.assertEqual(self.store.db.execute("SELECT state FROM jobs WHERE id=?", (job,)).fetchone()[0], "interrupted")
+
+    def test_recovery_snapshot_cannot_clear_newly_opened_session(self):
+        account = self.account()
+        self.store.acquire(resources_for(account), "manual:old")
+        snapshot = self.store.lease_snapshots()[0]
+        self.store.save_session("p1", "http://127.0.0.1:12345")
+        self.assertFalse(self.store.release_idle_lease(snapshot, engine_idle=True))
+        self.assertTrue(self.store.leases())
+
+    def test_recovery_snapshot_cannot_clear_changed_resource_group(self):
+        account = self.account()
+        self.store.acquire(resources_for(account), "manual:old")
+        snapshot = self.store.lease_snapshots()[0]
+        self.store.acquire(["proxy:new"], "manual:old")
+        self.assertFalse(self.store.release_idle_lease(snapshot, engine_idle=True))
+
     def test_failed_ready_does_not_close_existing_browser(self):
         account = self.account()
         self.gpm.ready.side_effect = AppError("offline")

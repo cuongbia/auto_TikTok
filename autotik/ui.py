@@ -334,7 +334,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.summary)
         layout.addLayout(self.row(button("Nhập tài khoản", self.import_accounts, "primary"),
             button("Chọn tất cả", lambda: self.select_all(True)), button("Bỏ chọn", lambda: self.select_all(False)),
-            button("Xuất dữ liệu", self.export_accounts)))
+            button("Xuất dữ liệu", self.export_accounts), button("Gỡ khóa cũ", self.unlock_old_leases)))
         self.search = QLineEdit()
         self.search.setPlaceholderText("Tìm ID, email, profile hoặc trạng thái...")
         layout.addWidget(self.search)
@@ -726,7 +726,27 @@ class MainWindow(QMainWindow):
             raise AppError("Dừng lượt chạy/đợi thao tác trước khi thay đổi profile.")
         locked = {r["resource"] for r in self.store.leases()}
         if any(set(resources_for(a)) & locked for a in accounts if a["profile_id"]):
-            raise AppError("Profile/proxy đang được giữ. Đóng profile bằng app trước khi sửa hoặc xoay.")
+            raise AppError("Profile/proxy đang được giữ. Nếu đã đóng hết Chrome, bấm Gỡ khóa cũ ở trang Tài khoản rồi thử lại.")
+
+    def unlock_old_leases(self):
+        if self.busy or self.deletion_busy or self.update_pending or (self.engine and self.engine.running):
+            return self.error("Đợi thao tác hoàn tất và dừng lượt chạy trước khi gỡ khóa cũ.")
+        if not self.store.leases():
+            self.refresh()
+            self.statusBar().showMessage("Không còn khóa profile/proxy nào.")
+            return
+        if QMessageBox.question(self, "Gỡ khóa profile/proxy cũ",
+                "Anh đã đóng các profile và muốn gỡ khóa cũ để thao tác lại?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        if self.busy or self.deletion_busy or self.update_pending or (self.engine and self.engine.running):
+            return self.error("Lượt chạy hoặc thao tác mới đã bắt đầu; chưa gỡ khóa.")
+        settings = self.collect_settings()
+        def done(value):
+            QMessageBox.information(self, "Kết quả gỡ khóa cũ",
+                f"Đã gỡ {value['released']} phiên khóa cũ; còn {value['kept']} phiên đang mở hoặc vừa thay đổi.")
+        self.async_task(lambda: Profiles(self.store, settings).reconcile_leases(
+            confirmed_closed=True, engine_idle=True), done)
 
     def bind_profile(self):
         try:
@@ -1226,6 +1246,14 @@ class MainWindow(QMainWindow):
 
     def monitor_profiles(self):
         sessions = self.store.sessions()
+        # Proxy-only leftovers have no browser to monitor and used to survive forever.
+        if not self.busy and not self.deletion_busy and not self.update_pending and not (self.engine and self.engine.running):
+            changed = False
+            for snapshot in self.store.lease_snapshots():
+                if not snapshot["active"] and not any(r.startswith("profile:") for r in snapshot["resources"]):
+                    changed = self.store.release_idle_lease(snapshot) or changed
+            if changed:
+                self.refresh()
         if self.monitor_busy or not sessions or self.installing_update or self.update_pending:
             return
         self.monitor_busy = True
@@ -1329,6 +1357,9 @@ class MainWindow(QMainWindow):
                 self.resume_run(run_id)
 
     def resume_run(self, run_id):
+        if self.busy or self.deletion_busy:
+            QTimer.singleShot(200, lambda: self.resume_run(run_id))
+            return
         try:
             self.engine = Engine(self.store, self.settings, self.bridge.update.emit, self.bridge.finished.emit)
             self.engine.resume(run_id)

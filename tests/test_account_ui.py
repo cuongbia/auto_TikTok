@@ -124,6 +124,50 @@ class AccountUITests(unittest.TestCase):
         self.window.refresh()
         self.assertEqual(self.window.model.index(0, 14).data(), "Mở")
 
+    def test_recovery_button_unblocks_account_with_orphaned_proxy_lock(self):
+        from autotik.engine import resources_for
+        account = self.store.accounts()[0]
+        self.store.acquire(resources_for(account), "manual:old")
+        with patch("autotik.ui.QMessageBox.question", return_value=QMessageBox.Yes), patch("autotik.ui.QMessageBox.information"):
+            self.window.unlock_old_leases()
+            self.wait_for_idle()
+        self.assertEqual(self.store.leases(), [])
+        self.window.ensure_idle([account])
+        self.assertTrue(self.window.centralWidget().isEnabled())
+
+    def test_recovery_refuses_to_run_while_scheduler_is_active(self):
+        self.store.acquire(["profile:p0", "proxy:direct"], "manual:old")
+        self.window.engine = MagicMock(running=True)
+        with patch.object(self.window, "error") as error:
+            self.window.unlock_old_leases()
+        self.assertTrue(self.store.leases())
+        error.assert_called_once()
+        self.window.engine = None
+
+    def test_proxy_only_orphan_is_cleaned_even_without_any_saved_session(self):
+        self.store.acquire(["proxy:direct"], "manual:old")
+        self.window.monitor_profiles()
+        self.assertEqual(self.store.leases(), [])
+
+    def test_recovery_rechecks_scheduler_after_confirmation(self):
+        self.store.acquire(["profile:p0", "proxy:direct"], "manual:old")
+        def started(*args):
+            self.window.engine = MagicMock(running=True)
+            return QMessageBox.Yes
+        with patch("autotik.ui.QMessageBox.question", side_effect=started), patch.object(self.window, "error") as error:
+            self.window.unlock_old_leases()
+        self.assertTrue(self.store.leases())
+        error.assert_called_once()
+        self.window.engine = None
+
+    def test_resume_is_deferred_during_foreground_recovery(self):
+        self.window.busy = True
+        with patch("autotik.ui.QTimer.singleShot") as timer, patch("autotik.ui.Engine") as engine:
+            self.window.resume_run("saved-run")
+        timer.assert_called_once()
+        engine.assert_not_called()
+        self.window.busy = False
+
     def test_deletion_indicator_shows_count_and_profile_name(self):
         self.window.deletion_busy = True
         self.window.deletion_has_profiles = True
