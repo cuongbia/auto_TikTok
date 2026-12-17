@@ -4,7 +4,8 @@ import time
 from urllib.parse import urlsplit
 from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
 from . import tiktok as web
-from .models import NeedsManual
+from .models import Cancelled, NeedsManual
+from .browser import close_upload_tab
 
 STUDIO_UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload?from=webapp&lang=vi-VN&tab=video"
 CONTENT_URL = "https://www.tiktok.com/tiktokstudio/content"
@@ -184,7 +185,54 @@ def success(page, baseline):
     return content_page(page) or bool(publication_evidence(page) - baseline)
 
 
+POST_NOW = re.compile(r"^\s*(?:Đăng\s+ngay|Post\s+now)\s*$", re.I)
+
+
+def post_now_target(page, control):
+    """Studio may render the action as a nested label inside a custom button."""
+    for frame in scopes(page):
+        buttons = frame.get_by_role("button", name=POST_NOW).or_(
+            frame.locator("button, [role=button]").filter(has_text=POST_NOW))
+        # A plain clickable div is only valid inside the continuation prompt.
+        labels = frame.get_by_text(POST_NOW)
+        for candidates, plain in ((buttons, False), (labels, True)):
+            for target in candidates.all():
+                control.check()
+                if not target.is_visible():
+                    continue
+                if plain:
+                    if not target.evaluate(r"""el => {
+                        if (el.closest('button,[role=button],[contenteditable=true]')) return false;
+                        for (let box=el.parentElement; box && box!==document.body; box=box.parentElement) {
+                            if (box.querySelector('[contenteditable=true],input[type=file]')) return false;
+                            const text=box.innerText || '';
+                            if (/Tiếp\s+tục\s+đăng|Continue\s+posting/i.test(text)
+                                && /Hủy|Huỷ|Cancel/i.test(text)) return true;
+                        }
+                        return false;
+                    }"""):
+                        continue
+                if not ready_button(target) or target.evaluate(
+                        """el => !!el.closest('[aria-disabled=true],[disabled],[contenteditable=true]')"""):
+                    continue
+                try:
+                    target.click(trial=True, timeout=600)
+                except BrowserError:
+                    continue
+                return target
+    return None
+
+
 def upload(page, files, caption, kind, control, report, on_submit):
+    try:
+        return _upload(page, files, caption, kind, control, report, on_submit)
+    except Cancelled:
+        # The active CDP connection is still available before the worker shuts down.
+        close_upload_tab(page)
+        raise
+
+
+def _upload(page, files, caption, kind, control, report, on_submit):
     report("[75%] Mở TikTok Studio để kiểm tra phiên đăng nhập")
     try:
         page.goto(STUDIO_UPLOAD_URL, wait_until="commit", timeout=60000)
@@ -272,33 +320,37 @@ def upload(page, files, caption, kind, control, report, on_submit):
     button = web.wait_for(page, ready_post, control, 180)
     if not button:
         raise NeedsManual("Nút Đăng chưa sẵn sàng; kiểm tra tải file/bản quyền. Chưa gửi bài.")
-    control.check()
     baseline = publication_evidence(page)
+    control.check()
     on_submit()
     report("[93%] Bấm Đăng; chờ popup Đăng ngay hoặc xác nhận xuất bản")
     try:
-        button.scroll_into_view_if_needed()
-        button.click(timeout=15000)
+        control.check()
+        button.click(timeout=3000, no_wait_after=True)
     except BrowserError:
         raise NeedsManual("Đã bắt đầu gửi bài nhưng click chưa rõ kết quả. Giữ profile và không tự đăng lại.") from None
     confirmed_click = False
     def confirmation():
         nonlocal confirmed_click
         check_login(page)
-        dismiss_popups(page, control)
         if success(page, baseline):
             return True
         if not confirmed_click:
-            for frame in scopes(page):
-                confirm = web.visible(frame, ["[role='dialog'] button:text-is('Đăng ngay')",
-                                              "[role='dialog'] button:text-is('Post now')",
-                                              "button:text-is('Đăng ngay')", "button:text-is('Post now')"])
-                if confirm and ready_button(confirm):
-                    control.check()
-                    report("[94%] Popup Tiếp tục đăng: bấm Đăng ngay")
+            confirm = post_now_target(page, control)
+            if confirm is not None:
+                report("[94%] Đã thấy Đăng ngay, đang xác nhận")
+                control.check()
+                try:
+                    confirm.click(timeout=1500, no_wait_after=True)
+                except BrowserError:
+                    # Navigation or a lost CDP response may follow a successful click.
                     confirmed_click = True
-                    confirm.click(timeout=15000)
-                    return success(page, baseline)
+                    report("[94%] Chưa rõ kết quả bấm Đăng ngay, đang kiểm tra và không bấm lại")
+                    return False
+                confirmed_click = True
+                report("[94%] Đã bấm Đăng ngay, đang chờ TikTok xác nhận")
+                return success(page, baseline)
+        dismiss_popups(page, control)
         return False
     if not web.wait_for(page, confirmation, control, 180):
         raise NeedsManual("Chưa có xác nhận xuất bản sau lệnh Đăng/Đăng ngay. Giữ file và profile; không tự gửi lại.")

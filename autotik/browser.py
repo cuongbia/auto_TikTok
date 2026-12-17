@@ -1,7 +1,7 @@
 """Attach to GPM's existing browser/context, following the reference CDP flow."""
 import inspect
 import time
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit, quote
 import requests
 from playwright.sync_api import Error as BrowserError
 from .models import NeedsManual
@@ -28,19 +28,56 @@ def browser_process(browser, endpoint):
         return None
 
 
+def is_upload_url(value):
+    url = urlsplit(value)
+    return (url.scheme == "https" and url.hostname in ("www.tiktok.com", "tiktok.com")
+            and url.path.rstrip("/") == "/tiktokstudio/upload")
+
+
+def close_upload_tab(page):
+    """Discard only the Studio upload tab when stopping its profile."""
+    try:
+        if is_upload_url(page.url) and not page.is_closed():
+            page.close(run_before_unload=False)
+    except BrowserError:
+        # GPM shutdown and process verification still run after disconnect.
+        pass
+
+
+def close_blocked_upload(endpoint):
+    # A pending beforeunload dialog can block Playwright's CDP initialization.
+    url = urlsplit(endpoint)
+    if url.scheme != "http" or url.hostname not in ("localhost", "127.0.0.1", "::1"):
+        return
+    base = f"http://{url.netloc}/json/"
+    with requests.Session() as http:
+        http.trust_env = False
+        targets = http.get(base + "list", timeout=(1, 2), allow_redirects=False).json()
+        for target in targets:
+            if target.get("type") == "page" and is_upload_url(target.get("url", "")):
+                http.get(base + "close/" + quote(target["id"], safe=""), timeout=(1, 2), allow_redirects=False)
+
+
 def close_cdp_browser(endpoint):
     """Close the actual browser process, not just its automation connection."""
     from playwright.sync_api import sync_playwright
+    try:
+        close_blocked_upload(endpoint)
+    except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+        pass
     with sync_playwright() as playwright:
         options = {"timeout": 5000}
         if "no_defaults" in inspect.signature(playwright.chromium.connect_over_cdp).parameters:
             options["no_defaults"] = True
         browser = playwright.chromium.connect_over_cdp(browser_socket(endpoint), **options)
         identity = browser_process(browser, endpoint)
+        session = browser.new_browser_cdp_session()
         for context in browser.contexts:
             for page in context.pages:
                 page.on("dialog", lambda dialog: dialog.accept() if dialog.type == "beforeunload" else dialog.dismiss())
-        session = browser.new_browser_cdp_session()
+                close_upload_tab(page)
+        if not browser.is_connected():
+            return identity
         try:
             session.send("Browser.close")
         except BrowserError:

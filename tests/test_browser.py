@@ -156,6 +156,67 @@ class BrowserTests(unittest.TestCase):
         self.assertIsNone(self.page.evaluate("sessionStorage.getItem('wrong_nav')"))
         self.assertIn("/tiktokstudio/content", self.page.url)
 
+    def studio_continue_prompt(self, role=""):
+        self.upload_html = f"""<input type=file accept='video/mp4'><div contenteditable=true></div>
+        <button data-e2e='post_video_button' onclick="box.hidden=false">Đăng</button>
+        <div id=box hidden style="position:fixed;inset:0;background:white">
+          <h2>Tiếp tục đăng?</h2>
+          <p>Chúng tôi vẫn đang kiểm tra video của bạn.</p>
+          <button onclick="window.wrong=true">Hủy</button>
+          <div {role} onclick="window.posts++;setTimeout(()=>document.body.innerHTML='Your video has been published',400)">
+             <span>Đăng&nbsp;ngay</span>
+          </div>
+        </div>
+        <script>window.posts=0;window.onbeforeunload=e=>{{e.preventDefault();e.returnValue='';}}</script>"""
+
+    def test_vietnamese_post_now_custom_controls_click_once(self):
+        self.timeout_patch.stop()
+        for role in ("role=button", "", "role=button aria-label=Confirm"):
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as root:
+                self.studio_continue_prompt(role)
+                if "aria-label" in role:
+                    self.upload_html = self.upload_html.replace("box.hidden=false",
+                        "box.hidden=false;shield.hidden=false;setTimeout(()=>shield.remove(),1100)")
+                    self.upload_html += '<div id=shield hidden style="position:fixed;inset:0"></div>'
+                file = Path(root)/"fixture.mp4"
+                file.write_bytes(b"fixture")
+                submits = []
+                with patch("autotik.tiktok.wait_for", side_effect=lambda page, fn, control, seconds:
+                           self.real_wait(page, fn, control, 5)):
+                    tiktok.upload(self.page, [file], "Đăng ngay", "video", self.control,
+                                  lambda _: None, lambda: submits.append(True))
+                self.assertEqual(submits, [True])
+                self.assertEqual(self.page.evaluate("window.posts"), 1)
+                self.assertFalse(self.page.evaluate("window.wrong"))
+                self.page.evaluate("window.onbeforeunload=null")
+
+    def test_stop_on_post_now_closes_only_upload_without_unload_prompt(self):
+        from autotik.engine import Control as RunControl
+        from autotik.models import Cancelled
+        control = RunControl()
+        control.wait = lambda seconds: control.check()
+        self.studio_continue_prompt("role=button")
+        other = self.context.new_page()
+        self.page.bring_to_front()
+        self.timeout_patch.stop()
+        dialogs, clicks = [], []
+        self.page.on("dialog", lambda d: (dialogs.append(d.type), d.dismiss()))
+        self.page.expose_function("clickedPostNow", lambda: clicks.append(True))
+        self.upload_html = self.upload_html.replace("window.posts++;", "clickedPostNow();window.posts++;")
+        def report(message):
+            if message.startswith("[94%]"):
+                control.stopped.set()
+        with tempfile.TemporaryDirectory() as root:
+            file = Path(root)/"fixture.mp4"
+            file.write_bytes(b"fixture")
+            with self.assertRaises(Cancelled), patch("autotik.tiktok.wait_for",
+                    side_effect=lambda page, fn, control, seconds: self.real_wait(page, fn, control, 5)):
+                tiktok.upload(self.page, [file], "caption", "video", control, report, lambda: None)
+            self.assertTrue(file.exists())
+        self.assertTrue(self.page.is_closed())
+        self.assertFalse(other.is_closed())
+        self.assertEqual((dialogs, clicks), ([], []))
+
     def test_post_now_click_alone_is_not_publication_confirmation(self):
         self.upload_html = """<input type='file' accept='video/mp4'><div contenteditable='true'></div>
         <button data-e2e='post_video_button' onclick="document.querySelector('#confirm').style.display='block'">Post</button>

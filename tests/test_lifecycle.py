@@ -12,6 +12,21 @@ from autotik.store import Store
 
 
 class LifecycleTests(unittest.TestCase):
+    def test_blocked_tab_fallback_only_targets_local_studio_upload(self):
+        from autotik.browser import close_blocked_upload
+        with patch("autotik.browser.requests.Session") as client:
+            close_blocked_upload("http://remote.example:9234")
+            client.assert_not_called()
+            http = client.return_value.__enter__.return_value
+            http.get.return_value.json.return_value = [
+                {"type": "page", "id": "upload", "url": "https://www.tiktok.com/tiktokstudio/upload?lang=vi"},
+                {"type": "page", "id": "other", "url": "https://example.com/tiktokstudio/upload"},
+                {"type": "page", "id": "content", "url": "https://www.tiktok.com/tiktokstudio/content"},
+                {"type": "iframe", "id": "frame", "url": "https://www.tiktok.com/tiktokstudio/upload"}]
+            close_blocked_upload("http://127.0.0.1:9234")
+            self.assertEqual([call.args[0] for call in http.get.call_args_list],
+                             ["http://127.0.0.1:9234/json/list", "http://127.0.0.1:9234/json/close/upload"])
+
     def test_process_identity_survives_restart_but_not_a_changed_cdp_address(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "test.db"

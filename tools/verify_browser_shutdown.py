@@ -29,8 +29,19 @@ with sync_playwright() as playwright:
         assert GPM(DEFAULT_SETTINGS).cdp_state(endpoint) == "open"
         identity = browser_process(browser, endpoint)
         assert identity, "Missing local Chrome process identity"
-        worker = threading.Thread(target=close)
-        page = browser.new_page()
+        worker = threading.Thread(target=close, daemon=True)
+        page = browser.new_context().new_page()
+        if "--pending" in sys.argv:
+            page.route("**/*", lambda route: route.fulfill(content_type="text/html",
+                body="""<button>Post</button><script>
+                window.onbeforeunload=e=>{e.preventDefault();e.returnValue='';}
+                </script>"""))
+            page.goto("https://www.tiktok.com/tiktokstudio/upload")
+            page.locator("button").click()
+            with page.expect_event("dialog", timeout=3000) as prompt:
+                page.context.new_cdp_session(page).send("Page.close")
+            assert prompt.value.type == "beforeunload"
+            print("BEFOREUNLOAD_PENDING", flush=True)
         worker.start()
         try:
             page.wait_for_timeout(10000)
