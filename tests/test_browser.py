@@ -38,7 +38,7 @@ class BrowserTests(unittest.TestCase):
     def setUp(self):
         self.context = self.browser.new_context()
         self.page = self.context.new_page()
-        self.context.route("**/*", lambda route: route.fulfill(status=200, content_type="text/html", body=self.html(route.request.url)))
+        self.context.route("**/*", lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=self.html(route.request.url)))
         self.login_html = "<html><body>Logged out</body></html>"
         self.upload_html = ""
         self.frame_html = ""
@@ -92,6 +92,49 @@ class BrowserTests(unittest.TestCase):
         self.assertNotIn("012345", " ".join(logs))
         self.assertGreaterEqual(sum(self.control.waits), 50)
         self.assertLessEqual(sum(self.control.waits), 90)
+
+    def test_studio_stacked_prompts_leave_unrelated_buttons_alone(self):
+        from autotik.publishing import dismiss_popups
+        self.page.set_content("""
+        <button onclick="this.remove()">Accept all</button>
+        <div>Notifications<button onclick="window.wrong=true">Turn on</button></div>
+        <div style="position:fixed;inset:0;background:white">Automatic content checks
+          <button onclick="this.parentElement.remove()">Turn on</button>
+        </div>""")
+        dismiss_popups(self.page, self.control)
+        self.assertEqual(self.page.locator("button").all_inner_texts(), ["Turn on"])
+        self.assertFalse(self.page.evaluate("window.wrong"))
+
+    def test_studio_chained_popups_across_frames_before_caption_and_post(self):
+        self.timeout_patch.stop()
+        self.upload_html = """
+        <button onclick="this.remove()"><span>Chấp nhận tất cả</span></button>
+        <div>Thông báo<button onclick="window.wrong=true">Bật</button></div>
+        <iframe src='/fixture_upload_frame'></iframe>
+        <div id="checks" hidden style="position:fixed;inset:0;background:white">
+          Bật kiểm tra nội dung tự động?
+          <button onclick="checks.remove();frames[0].showTip()"><span>Bật</span></button>
+        </div>"""
+        self.frame_html = """
+        <input type="file" accept="video/mp4" onchange="setTimeout(()=>parent.checks.hidden=false,150)">
+        <div id="tip" hidden><button onclick="tip.remove();editor.hidden=false"><span>Đã hiểu</span></button></div>
+        <div id="editor" hidden contenteditable="true" oninput="late.hidden=false"></div>
+        <button data-e2e="post_video_button" onclick="parent.saved=editor.innerText;
+          document.body.innerHTML='Your video has been published'">Đăng</button>
+        <div id="late" hidden style="position:fixed;inset:0;background:white">
+          <button onclick="this.parentElement.remove()">Got it</button>
+        </div>
+        <script>function showTip(){tip.hidden=false}</script>"""
+        submitted = []
+        with tempfile.TemporaryDirectory() as root:
+            file = Path(root) / "demo.mp4"
+            file.write_bytes(b"fixture")
+            tiktok.upload(self.page, [file], "Nội dung #test", "video", self.control,
+                          lambda _: None, lambda: submitted.append(True))
+        self.assertEqual(submitted, [True])
+        self.assertEqual(self.page.evaluate("window.saved"), "Nội dung #test")
+        self.assertFalse(self.page.evaluate("window.wrong"))
+        self.assertEqual(self.control.waits.count(1.5), 4)
 
     def test_reference_iframe_caption_and_post_now_do_not_click_navigation(self):
         self.upload_html = """<button onclick="sessionStorage.setItem('wrong_nav','yes')">Post</button>

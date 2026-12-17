@@ -32,22 +32,47 @@ def check_login(page):
         raise NeedsManual("TikTok Studio chuyển về đăng nhập; giữ profile để đăng nhập lại.")
 
 
-def dismiss_popups(page, control):
+def next_popup(page):
     for frame in scopes(page):
         cancel = web.visible(frame, ["[role='dialog']:has-text('muốn thoát') button:text-is('Hủy')",
                                      "[role='dialog']:has-text('không được lưu') button:text-is('Hủy')",
                                      "[role='dialog']:has-text('want to leave') button:text-is('Cancel')",
                                      "[role='dialog']:has-text('want to exit') button:text-is('Cancel')"])
-        if cancel:
-            control.check()
-            cancel.click()
-        for selector in ("button:text-is('Đã hiểu')", "button:text-is('Got it')",
-                         "button:text-is('Chấp nhận tất cả')", "button:text-is('Accept all')",
-                         "[role='dialog'] button:text-is('Bật')", "[role='dialog'] button:text-is('Turn on')"):
-            popup = web.visible(frame, [selector])
-            if popup and popup.is_enabled():
-                control.check()
-                popup.click()
+        if cancel and cancel.is_enabled():
+            return cancel
+        # Studio also uses plain overlay divs and tooltips with nested spans.
+        for button in frame.locator("button:visible").filter(
+                has_text=re.compile(r"^\s*(Bật|Turn on|Đã hiểu|Got it|Chấp nhận tất cả|Accept all)\s*$", re.I)).all():
+            if not button.is_enabled():
+                continue
+            if button.inner_text().strip().lower() in ("bật", "turn on"):
+                # Do not switch on unrelated settings elsewhere on the upload page.
+                if not button.evaluate("""el => {
+                    for (let box = el.parentElement; box && box !== document.body; box = box.parentElement) {
+                        if (/kiểm tra (nội dung|tự động)|bản quyền|content check|copyright|automatic checks|check.*content/i.test(box.innerText)
+                            && !box.querySelector('input[type=file], [contenteditable=true]')) return true;
+                    }
+                    return false;
+                }"""):
+                    continue
+            try:
+                button.click(trial=True, timeout=400)
+            except BrowserError:
+                # A higher overlay can cover another still-visible prompt.
+                continue
+            return button
+
+
+def dismiss_popups(page, control):
+    # Re-scan from the top after each click. New overlays can appear in another frame.
+    for _ in range(6):
+        control.check()
+        popup = next_popup(page)
+        if not popup:
+            return
+        control.check()
+        popup.click(timeout=1000)
+        control.wait(1.5)
 
 
 def file_target(page, kind):
@@ -102,8 +127,7 @@ def caption_editor(page, preferred=None):
 
 def write_caption(editor, caption, control):
     control.check()
-    editor.scroll_into_view_if_needed()
-    editor.click()
+    editor.click(timeout=1000)
     try:
         editor.evaluate("""(el,text) => {
             el.focus(); const range=document.createRange(); range.selectNodeContents(el);
@@ -190,17 +214,30 @@ def upload(page, files, caption, kind, control, report, on_submit):
                     raise NeedsManual("Chưa nạp được file vào Studio; giữ profile để kiểm tra.") from None
     report("[85%] Chờ TikTok tải và mã hóa nội dung (12s)")
     control.wait(12)
-    dismiss_popups(page, control)
     work_frame = target[0] if target else page.main_frame
-    editor = web.wait_for(page, lambda: caption_editor(page, work_frame), control, 30)
-    if not editor:
-        raise NeedsManual("Chưa có ô caption; chưa gửi lệnh đăng.")
-    report("[90%] Điền nguyên caption và hashtag đã chọn")
-    write_caption(editor, caption, control)
+    report("[88%] Kiểm tra popup nội dung, cookie và hướng dẫn")
+
+    def fill_when_ready():
+        check_login(page)
+        dismiss_popups(page, control)
+        editor = caption_editor(page, work_frame)
+        if not editor:
+            return False
+        report("[90%] Điền nguyên caption và hashtag đã chọn")
+        write_caption(editor, caption, control)
+        return True
+
+    if not web.wait_for(page, fill_when_ready, control, 30):
+        raise NeedsManual("Không thể điền caption. Kiểm tra popup trên Studio. Chưa gửi lệnh đăng.")
+
     def ready_post():
         check_login(page)
         dismiss_popups(page, control)
-        return post_button(page, work_frame)
+        button = post_button(page, work_frame)
+        if button:
+            # Test pointer access before committing the one-shot submission.
+            button.click(trial=True, timeout=1000)
+        return button
     report("[92%] Chờ nút Đăng chính sẵn sàng")
     button = web.wait_for(page, ready_post, control, 180)
     if not button:
