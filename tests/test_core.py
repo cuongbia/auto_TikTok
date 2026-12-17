@@ -249,11 +249,39 @@ class GPMTests(unittest.TestCase):
             GPM(self.settings("legacy"), http).verify_proxy("p", "1.2.3.4:80:u:p")
 
     def test_close_waits_for_cdp_shutdown(self):
-        import requests
         http = Session([Response({"success": True})])
-        http.get = MagicMock(side_effect=requests.ConnectionError())
-        GPM(self.settings("legacy"), http).close("p", "http://127.0.0.1:12345")
-        http.get.assert_called_once()
+        gpm = GPM(self.settings("legacy"), http)
+        with patch.object(gpm, "cdp_state", side_effect=["open", "closed"]):
+            gpm.close("p", "http://127.0.0.1:12345")
+        self.assertEqual(len(http.calls), 1)
+
+    def test_close_already_closed_profile_does_not_repeat_stop(self):
+        http = Session([])
+        gpm = GPM(self.settings("global"), http)
+        with patch.object(gpm, "cdp_state", return_value="closed"):
+            gpm.close("p", "http://127.0.0.1:12345")
+        self.assertEqual(http.calls, [])
+
+    def test_rejected_stop_succeeds_only_when_browser_is_confirmed_closed(self):
+        for state in ("closed", "unknown", "open"):
+            http = Session([Response({"success": False})])
+            gpm = GPM(self.settings("global"), http)
+            with patch.object(gpm, "cdp_state", side_effect=["open", state]):
+                if state == "closed":
+                    gpm.close("p", "http://127.0.0.1:12345")
+                else:
+                    with self.assertRaises(AppError):
+                        gpm.close("p", "http://127.0.0.1:12345")
+
+    def test_windows_refusal_hidden_in_request_message_is_confirmed_by_tcp(self):
+        import requests
+        http = MagicMock()
+        http.get.side_effect = requests.ConnectionError("localized connection failure")
+        gpm = GPM(self.settings("global"), http)
+        with patch("autotik.gpm.socket.create_connection", side_effect=ConnectionRefusedError()):
+            self.assertEqual(gpm.cdp_state("http://127.0.0.1:12345"), "closed")
+        with patch("autotik.gpm.socket.create_connection", side_effect=TimeoutError()):
+            self.assertEqual(gpm.cdp_state("http://127.0.0.1:12345"), "unknown")
 
     def test_uncertain_close_keeps_error(self):
         import requests
@@ -264,6 +292,11 @@ class GPMTests(unittest.TestCase):
 
 
 class MailTests(unittest.TestCase):
+    def test_missing_mail_key_has_actionable_message_for_each_provider(self):
+        for provider in ("webmail", "hotmail"):
+            with self.assertRaisesRegex(NeedsManual, "API key"):
+                mail_provider({"provider": provider}, dict(DEFAULT_SETTINGS, mail_api_key="  "))
+
     def setUp(self):
         self.rate = patch("autotik.mail.rate_limit")
         self.rate.start()

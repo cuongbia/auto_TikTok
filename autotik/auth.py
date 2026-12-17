@@ -131,6 +131,8 @@ def login(page, account, settings, control, report, provider_factory):
     if authenticated(page):
         return profile_identity(page, control, report, settle=True)
     method = email_method(page)
+    if not settings.get("mail_api_key", "").strip():
+        raise NeedsManual("TikTok yêu cầu OTP nhưng máy này chưa có API key mail. Vào Cài đặt > API key 1Mail rồi chạy lại đăng nhập.")
     if method:
         if provider is None:
             provider = provider_factory(account, settings)

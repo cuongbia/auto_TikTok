@@ -169,6 +169,13 @@ class BrowserTests(unittest.TestCase):
             tiktok.login(self.page, {"email": "x@example.com"}, DEFAULT_SETTINGS, self.control, lambda text: None)
             provider.assert_not_called()
 
+    def test_otp_without_key_points_to_settings_instead_of_generic_form_error(self):
+        self.login_html = """<input name='username'><input type='password'>
+        <button type='submit' onclick="document.body.innerHTML='&lt;input name=code&gt;'">Log in</button>"""
+        account = dict(parse_account("id|fixture@example.com|password").__dict__)
+        with self.assertRaisesRegex(NeedsManual, "API key"):
+            tiktok.login(self.page, account, dict(DEFAULT_SETTINGS, mail_api_key=""), self.control, lambda _: None)
+
     def test_upload_confirms_only_after_submit(self):
         self.upload_html = """<input type='file' accept='video/mp4'>
         <div contenteditable='true' role='textbox'></div>

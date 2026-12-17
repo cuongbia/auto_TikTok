@@ -1,4 +1,8 @@
-# Kiểm chứng bản 0.4.1
+# Kiểm chứng bản 0.4.2
+
+Ngày 17/12/2026: 161 kiểm tra đã qua (51 core, 19 UI, 91 browser/profile/reference/update). Đã kiểm tra API key che ký tự, lưu mã hóa và đọc lại; kiểm tra mail dùng key vừa nhập; OTP thiếu key có hướng dẫn cụ thể. UI kiểm tra spinner hoạt động, ngăn bấm lặp, mở lại giao diện sau thành công/lỗi, giữ nút Dừng khi xóa trong lúc chạy. Kiểm tra đóng Chrome đổi nút Đóng thành Mở và giải phóng khóa khi xác nhận; timeout mạng vẫn giữ phiên. Chưa xác minh hộp thư thật trên máy khác.
+
+## Lịch sử 0.4.1
 
 Ngày 17/12/2026: toàn bộ 149 kiểm tra hồi quy đã qua. Kiểm thử Chrome cục bộ với `--force-device-scale-factor=0.7` và CDP xác nhận devicePixelRatio ≈ 0.7, cửa sổ ở trạng thái normal, kích thước 900×720 DIP. Chưa xác nhận hiển thị trên máy GPM Global v1 bị lỗi. Các kết quả của bản 0.4.0 bên dưới được giữ làm lịch sử kiểm chứng.
 

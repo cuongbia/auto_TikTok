@@ -36,6 +36,10 @@ class WebMail:
         rate_limit(control)
         try:
             response = self.http.get("https://1mailapi.com/api/" + path, timeout=(5, 15), allow_redirects=False)
+            if response.status_code in (401, 403):
+                raise NeedsManual("1MailAPI từ chối API key. Kiểm tra API key 1Mail trong Cài đặt.")
+            if response.status_code == 429:
+                raise AppError("1MailAPI đang giới hạn tần suất (429). Đợi một phút rồi thử lại.")
             response.raise_for_status()
             return response.json()
         except (requests.RequestException, ValueError):
@@ -140,6 +144,9 @@ class Hotmail:
 
 
 def mail_provider(account, settings):
+    key = str(settings.get("mail_api_key") or "").strip()
+    if not key:
+        raise NeedsManual("Chưa có API key mail trên máy này. Vào Cài đặt > API key 1Mail, lưu key rồi Kiểm tra mail.")
     if account["provider"] == "hotmail":
-        return Hotmail(account["email"], account.get("mail_password", ""), settings["mail_api_key"])
-    return WebMail(account["email"], settings["mail_api_key"])
+        return Hotmail(account["email"], account.get("mail_password", ""), key)
+    return WebMail(account["email"], key)

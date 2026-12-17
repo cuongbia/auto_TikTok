@@ -26,6 +26,34 @@ from .theme import stylesheet, SPACE, TOKENS
 from . import __version__
 from .updater import GitHubUpdates, repository, prepare_installer, launch_installer
 from .profiles import Profiles
+from PySide6.QtGui import QPainter, QPen
+
+
+class LoadingSpinner(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(22, 22)
+        self.angle = 0
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.advance)
+
+    def advance(self):
+        self.angle = (self.angle + 30) % 360
+        self.update()
+
+    def showEvent(self, event):
+        self.timer.start(80)
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(self.palette().color(QPalette.Highlight), 3))
+        painter.drawArc(self.rect().adjusted(3, 3, -3, -3), -self.angle * 16, 260 * 16)
 
 WORKFLOWS = {"full": "Toàn bộ quy trình", "interact": "Xem và tương tác", "upload": "Đăng bài"}
 
@@ -255,6 +283,18 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(sidebar)
         root_layout.addWidget(self.stack, 1)
         self.setCentralWidget(root)
+        self.loading_indicator = QWidget()
+        indicator_layout = QHBoxLayout(self.loading_indicator)
+        indicator_layout.setContentsMargins(4, 0, 4, 0)
+        self.loading_spinner = LoadingSpinner()
+        self.loading_label = QLabel("Đang xử lý…")
+        indicator_layout.addWidget(self.loading_spinner)
+        indicator_layout.addWidget(self.loading_label)
+        self.loading_stop = button("Dừng lượt chạy", self.stop, "danger")
+        indicator_layout.addWidget(self.loading_stop)
+        self.statusBar().addPermanentWidget(self.loading_indicator)
+        self.loading_indicator.hide()
+        self.loading_stop.hide()
         self.statusBar().showMessage("Sẵn sàng. Nhập tài khoản để tạo profile GPM tự động.")
         self.navigate(0)
         self.refresh()
@@ -452,6 +492,11 @@ class MainWindow(QMainWindow):
         form.addRow("Chrome core khi tạo profile", label("Ngẫu nhiên core đã cài và tương thích Local API GPM"))
         layout.addWidget(group)
         group, form = self.form_group("Email và giao diện")
+        mail_key = self.input("mail_api_key", "password")
+        mail_key.setPlaceholderText("Nhập API key 1Mail cho máy này")
+        form.addRow("API key 1Mail", mail_key)
+        form.addRow(button("Kiểm tra mail", self.check_mail))
+        form.addRow(label("Nhập key rồi bấm Lưu cài đặt. Bản GitHub không kèm key riêng; mỗi máy cần cấu hình một lần.", "subtitle"))
         form.addRow("Thời gian chờ OTP (giây)", self.input("otp_timeout", "spin", minimum=30, maximum=600))
         form.addRow("Giao diện", self.input("theme", "combo", [("Tối", "dark"), ("Sáng", "light")]))
         layout.addWidget(group)
@@ -459,6 +504,23 @@ class MainWindow(QMainWindow):
         layout.addWidget(label("Mật khẩu, API key và proxy được mã hóa. Khóa dùng Windows DPAPI khi khả dụng; nếu hệ thống không hỗ trợ thì bảo vệ bằng quyền truy cập Windows riêng.", "subtitle"))
         layout.addLayout(self.row(button("Lưu cài đặt", self.save_settings, "primary"), button("Kiểm tra kết nối GPM", self.check_gpm)))
         layout.addStretch()
+
+    def check_mail(self):
+        try:
+            from .mail import mail_provider
+            settings = self.collect_settings()
+            if not settings.get("mail_api_key", "").strip():
+                raise AppError("Chưa có API key trên máy này. Nhập API key 1Mail rồi bấm Lưu cài đặt.")
+            accounts = self.selected(required=False)
+            if len(accounts) != 1:
+                raise AppError("Chọn một tài khoản ở trang Tài khoản rồi bấm Kiểm tra mail.")
+            def check():
+                mail_provider(accounts[0], settings).baseline()
+                return True
+            self.async_task(check, lambda _: QMessageBox.information(self, "Kiểm tra mail",
+                "Đã đọc được hộp thư bằng API key này. Có thể đăng nhập để lấy OTP mới."))
+        except AppError as exc:
+            self.error(str(exc))
 
     def collect_settings(self):
         result = dict(self.settings)
@@ -509,12 +571,13 @@ class MainWindow(QMainWindow):
     def refresh(self):
         rows = self.store.accounts()
         leases = self.store.leases()
-        self.model.open_profiles = {r["resource"][8:] for r in leases if r["resource"].startswith("profile:")}
+        self.model.open_profiles = {s["profile_id"] for s in self.store.sessions()}
         with self.store.guard:
             running = {r[0] for r in self.store.db.execute("SELECT id FROM jobs WHERE state IN ('running','queued','update_wait')")}
         self.model.busy_profiles = {r["resource"][8:] for r in leases if r["resource"].startswith("profile:") and r["owner"] in running}
         self.model.refresh(rows)
         self.summary.setText(f"{len(rows)} tài khoản  |  {self.settings['threads']} luồng tối đa  |  {len({r['owner'] for r in leases})} phiên đang giữ profile/proxy")
+        self.update_loading_ui()
         if hasattr(self, "proxy_list"):
             self.proxy_list.setPlainText("\n".join(f"{p.endpoint}  |  {'Có link xoay' if p.rotate_url else 'Chưa có link xoay'}" for p in self.store.proxies()))
 
@@ -536,12 +599,13 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "auto_TikTok", message)
 
     def async_task(self, fn, result=None, mutate=False, error_handler=None):
-        if self.busy or (mutate and self.engine and self.engine.running):
+        if self.busy or self.deletion_busy or (mutate and self.engine and self.engine.running):
             self.error("Đang có thao tác. Đợi hoàn tất hoặc dừng lượt chạy trước.")
             return
         task = Task(fn)
         self.tasks.add(task)
         self.busy = True
+        self.update_loading_ui()
         self.statusBar().showMessage("Đang xử lý...")
         task.signals.error.connect(error_handler or self.error)
         if result:
@@ -549,10 +613,23 @@ class MainWindow(QMainWindow):
         def done():
             self.tasks.discard(task)
             self.busy = False
+            self.update_loading_ui()
             self.refresh()
             self.statusBar().showMessage("Thao tác đã kết thúc. Xem kết quả trên bảng.")
         task.signals.finished.connect(done)
         QThreadPool.globalInstance().start(task)
+
+    def update_loading_ui(self):
+        running = bool(self.engine and self.engine.running)
+        blocking = self.busy or self.deletion_busy or self.update_pending or self.installing_update
+        active = blocking or running
+        self.loading_label.setText("Đang xóa profile…" if self.deletion_busy else
+            "Đang cập nhật…" if self.update_pending or self.installing_update else
+            "Đang xử lý…" if self.busy else "Đang chạy…")
+        self.loading_indicator.setVisible(active)
+        self.centralWidget().setEnabled(not blocking)
+        self.centralWidget().setCursor(Qt.WaitCursor if blocking else Qt.ArrowCursor)
+        self.loading_stop.setVisible(blocking and running and not self.installing_update)
 
     def import_accounts(self):
         if self.busy or self.update_pending or (self.engine and self.engine.running):
@@ -698,6 +775,7 @@ class MainWindow(QMainWindow):
         if not self.store.profile_deletion_requests() and not self.store.pending_cleanup():
             return
         self.deletion_busy = True
+        self.update_loading_ui()
         settings = dict(self.settings)
         busy_accounts = self.engine.active_accounts() if self.engine else set()
         task = Task(lambda: Profiles(self.store, settings).process_deletions(busy_accounts=busy_accounts))
@@ -709,6 +787,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("Đã xóa xong tài khoản và profile tương ứng trên GPM.")
         def finished():
             self.deletion_busy = False
+            self.update_loading_ui()
             self.tasks.discard(task)
         task.signals.result.connect(result)
         task.signals.finished.connect(finished)
@@ -1198,6 +1277,7 @@ class MainWindow(QMainWindow):
             self.close()
         except (AppError, OSError) as exc:
             self.update_pending = False
+            self.update_loading_ui()
             self.error(str(exc) if isinstance(exc, AppError) else "Không khởi động được bộ cập nhật. Bản hiện tại được giữ nguyên.")
             if run_id:
                 self.resume_run(run_id)
@@ -1209,6 +1289,7 @@ class MainWindow(QMainWindow):
             self.run_button.setEnabled(False)
             self.stop_button.setEnabled(True)
             self.pause_button.setEnabled(True)
+            self.update_loading_ui()
             self.pause_button.setText("Tiếp tục" if self.engine.control.paused.is_set() else "Tạm dừng")
             self.statusBar().showMessage("Đã khôi phục lượt chạy sau cập nhật")
         except AppError as exc:

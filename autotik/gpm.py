@@ -4,6 +4,7 @@ import os
 import subprocess
 import time
 import random
+import socket
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -202,18 +203,24 @@ class GPM:
         return address if address.startswith(("http://", "https://")) else "http://" + address
 
     def close(self, profile, cdp=None):
+        if cdp and self.cdp_state(cdp) == "closed":
+            return
         self.check_target()
         action = "stop" if self.detect() == "global" else "close"
-        self._call("GET", f"profiles/{action}/" + self._id(profile))
+        try:
+            self._call("GET", f"profiles/{action}/" + self._id(profile))
+        except GPMError:
+            if cdp and self.cdp_state(cdp) == "closed":
+                return
+            raise
         if cdp:
             # GPM can acknowledge a stop before Chrome has actually exited.
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
-                try:
-                    self.http.get(cdp.rstrip("/") + "/json/version", timeout=(1, 2), allow_redirects=False)
-                except requests.ConnectionError:
+                state = self.cdp_state(cdp)
+                if state == "closed":
                     return
-                except requests.RequestException:
+                if state == "unknown":
                     raise AppError("Không xác nhận được trình duyệt đã đóng. Khóa proxy tiếp tục được giữ.") from None
                 time.sleep(0.3)
             raise AppError("Trình duyệt chưa đóng sau lệnh GPM. Khóa proxy tiếp tục được giữ.")
@@ -325,6 +332,17 @@ class GPM:
                     reason = getattr(item, "reason", None)
                     if isinstance(reason, BaseException):
                         chain.append(reason)
-            return "unknown"
+            # urllib3 can keep WinError 10061 only in the rendered message.
+            # Confirm refusal with TCP rather than parsing localized error text.
+            try:
+                parsed = urlsplit(cdp)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname or not parsed.port:
+                    return "unknown"
+                with socket.create_connection((parsed.hostname, parsed.port), timeout=1):
+                    return "unknown"
+            except ConnectionRefusedError:
+                return "closed"
+            except (OSError, ValueError):
+                return "unknown"
         except (requests.RequestException, ValueError):
             return "unknown"

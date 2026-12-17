@@ -7,7 +7,9 @@ from unittest.mock import patch, MagicMock
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton, QMenu, QMessageBox
+from PySide6.QtWidgets import QApplication, QPushButton, QMenu, QMessageBox, QLineEdit
+import threading
+import time
 from autotik.store import Store
 from autotik.models import parse_account
 from autotik.ui import MainWindow
@@ -43,7 +45,8 @@ class AccountUITests(unittest.TestCase):
         texts = {b.text() for b in self.window.findChildren(QPushButton)}
         for name in ("Tạo profile", "Gắn profile", "Đăng nhập tự động", "Đăng nhập thủ công", "Lấy thông tin", "Đóng profile đã chọn"):
             self.assertNotIn(name, texts)
-        self.assertNotIn("mail_api_key", self.window.inputs)
+        self.assertIn("mail_api_key", self.window.inputs)
+        self.assertEqual(self.window.inputs["mail_api_key"][1].echoMode(), QLineEdit.Password)
         self.assertNotIn("browser_version", self.window.inputs)
 
     def menu(self, row):
@@ -55,6 +58,96 @@ class AccountUITests(unittest.TestCase):
         with patch("autotik.ui.QMenu", TestMenu):
             self.window.account_menu(position)
         return self.window.last_context_menu
+
+    def wait_for_idle(self):
+        deadline = time.monotonic() + 5
+        while (self.window.busy or self.window.monitor_busy or self.window.deletion_busy) and time.monotonic() < deadline:
+            self.app.processEvents()
+            QTest.qWait(10)
+        self.assertFalse(self.window.busy or self.window.monitor_busy or self.window.deletion_busy)
+
+    def test_mail_key_is_masked_persisted_and_encrypted(self):
+        key = "private-test-key-only"
+        self.window.inputs["mail_api_key"][1].setText("  " + key + "  ")
+        self.assertTrue(self.window.save_settings(quiet=True))
+        saved = self.store.db.execute("SELECT value FROM settings WHERE key='mail_api_key'").fetchone()[0]
+        self.assertNotIn(key, saved)
+        reopened = Store(self.store.path)
+        try:
+            self.assertEqual(reopened.settings()["mail_api_key"], key)
+        finally:
+            reopened.close()
+
+    def test_async_loading_blocks_duplicate_clicks_and_restores_after_success(self):
+        release = threading.Event()
+        self.window.async_task(lambda: release.wait(5))
+        try:
+            self.app.processEvents()
+            self.assertTrue(self.window.loading_indicator.isVisible())
+            self.assertTrue(self.window.loading_spinner.timer.isActive())
+            self.assertFalse(self.window.centralWidget().isEnabled())
+            callback = MagicMock()
+            with patch.object(self.window, "error"):
+                self.window.async_task(callback)
+            callback.assert_not_called()
+        finally:
+            release.set()
+            self.wait_for_idle()
+        self.assertTrue(self.window.centralWidget().isEnabled())
+        self.assertFalse(self.window.loading_indicator.isVisible())
+
+    def test_loading_also_recovers_after_error(self):
+        from autotik.models import AppError
+        with patch.object(self.window, "error") as error:
+            self.window.async_task(lambda: (_ for _ in ()).throw(AppError("test error")))
+            self.wait_for_idle()
+        error.assert_called_once()
+        self.assertTrue(self.window.centralWidget().isEnabled())
+        self.assertFalse(self.window.loading_indicator.isVisible())
+
+    def test_loading_during_deletion_keeps_stop_accessible_for_active_run(self):
+        self.window.engine = MagicMock(running=True)
+        self.window.deletion_busy = True
+        self.window.update_loading_ui()
+        self.assertTrue(self.window.loading_indicator.isVisible())
+        self.assertFalse(self.window.centralWidget().isEnabled())
+        self.assertTrue(self.window.loading_stop.isVisible())
+        self.assertTrue(self.window.loading_stop.isEnabled())
+        self.window.loading_stop.click()
+        self.window.engine.control.stopped.set.assert_called_once()
+        self.window.engine = None
+        self.window.deletion_busy = False
+        self.window.update_loading_ui()
+
+    def test_stale_lease_without_session_does_not_show_close_button(self):
+        self.store.acquire(["profile:p0"], "manual:old")
+        self.window.refresh()
+        self.assertEqual(self.window.model.index(0, 14).data(), "Mở")
+
+    def test_external_close_changes_button_to_open_and_releases_lease(self):
+        self.store.acquire(["profile:p0"], "manual:test")
+        self.store.save_session("p0", "http://127.0.0.1:12345")
+        with self.store.db:
+            self.store.db.execute("UPDATE sessions SET opened=0")
+        self.window.refresh()
+        self.assertEqual(self.window.model.index(0, 14).data(), "Đóng")
+        with patch("autotik.ui.GPM") as gpm:
+            gpm.return_value.cdp_state.return_value = "closed"
+            for _ in range(2):
+                self.window.monitor_profiles()
+                self.wait_for_idle()
+        self.assertEqual(self.window.model.index(0, 14).data(), "Mở")
+        self.assertEqual(self.store.leases(), [])
+
+    def test_check_mail_uses_entered_key_without_sending_otp(self):
+        self.window.inputs["mail_api_key"][1].setText("test-key")
+        self.window.model.checked.add(self.store.accounts()[0]["key"])
+        with patch("autotik.mail.mail_provider") as provider, patch("autotik.ui.QMessageBox.information"):
+            self.window.check_mail()
+            self.wait_for_idle()
+        self.assertEqual(provider.call_args.args[1]["mail_api_key"], "test-key")
+        provider.return_value.baseline.assert_called_once_with()
+        provider.return_value.wait_code.assert_not_called()
 
     def test_right_click_unselected_row_does_not_use_other_checked_rows(self):
         rows = self.store.accounts()
