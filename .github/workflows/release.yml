@@ -39,6 +39,8 @@ jobs:
         run: python -m unittest discover -s tests -p test_updates.py -v
       - name: Test full queues with 20 threads and 9 proxies
         run: python -m unittest discover -s tests -p test_scheduler_lifecycle.py -v
+      - name: Test proxy credential identity and inventory migration
+        run: python -m unittest discover -s tests -p test_proxy_identity.py -v
       - name: Test confirmed browser shutdown and fallback
         run: python -m unittest discover -s tests -p test_lifecycle.py -v
       - name: Test account and profile management

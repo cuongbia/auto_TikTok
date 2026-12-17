@@ -53,8 +53,22 @@ class ProxySpec:
         return ":".join(self.raw.split(":")[:2]).lower()
 
     @property
+    def identity(self):
+        return hashlib.sha256(self.raw.encode("utf-8")).hexdigest()
+
+    @property
+    def storage_key(self):
+        return hashlib.sha256((self.raw + "\0" + self.rotate_url).encode("utf-8")).hexdigest()
+
+    @property
+    def display_name(self):
+        parts = self.raw.split(":", 3)
+        user = parts[2] if len(parts) == 4 else "Không xác thực"
+        return f"{self.endpoint} | {user} | #{self.storage_key[:8]}"
+
+    @property
     def locks(self):
-        keys = ["proxy:" + self.endpoint]
+        keys = ["proxy:" + self.identity]
         if self.rotate_url:
             keys.append("rotate:" + hashlib.sha256(self.rotate_url.encode()).hexdigest())
         return keys

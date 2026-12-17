@@ -1,4 +1,10 @@
-# Kiểm chứng bản 0.4.5
+# Kiểm chứng bản 0.4.6
+
+215 kiểm tra đã qua: 55 core, 56 profile, 30 UI, 5 hàng đợi, 10 lifecycle/process, 8 nhận diện và chuyển dữ liệu proxy, 51 browser/reference/update. Kiểm tra cùng gateway nhưng khác username hoặc password chạy đồng thời: 9 profile thuộc 3 cấu hình xác thực đạt 3 đồng thời, không trùng khóa cùng cấu hình và chạy đủ cả 9 profile. Host/port được chuẩn hóa, username/password giữ nguyên chữ hoa/thường. Khóa nội bộ không chứa thông tin xác thực dạng rõ.
+
+Kiểm tra kho giữ nhiều biến thể xác thực qua khởi động lại, không ghi đè biến thể link xoay, phục hồi dòng đã bị kho cũ ghi đè từ dữ liệu tài khoản, chuyển đúng khóa đang giữ sang cấu hình có chủ sở hữu xác định, và giữ an toàn khóa cũ chưa xác định được thông tin. UI hiển thị lựa chọn riêng theo username/mã cấu hình, không đưa mật khẩu vào nhãn.
+
+## Lịch sử 0.4.5
 
 205 kiểm tra đã qua: 55 core, 56 profile, 29 UI, 4 hàng đợi/vòng đời, 10 đóng trình duyệt/tiến trình, 51 browser/reference/update. Hàng đợi mô phỏng 100 profile với 20 luồng và 9 proxy độc lập chạy đủ hai lượt, đạt đỉnh 9 đồng thời, không trùng proxy, không sót profile hoặc khóa sau mỗi lượt. Kiểm tra lỗi khởi tạo riêng tài khoản không hủy hàng đợi; lỗi đóng tạm thời tự thử lại rồi tiếp tục profile chờ; khi chưa xác nhận đóng, hàng đợi chờ chứ không bị bỏ. Lỗi kiểm tra ban đầu vẫn đóng phiên đã nhận từ lượt trước trước khi trả proxy.
 

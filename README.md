@@ -1,5 +1,9 @@
 # auto_TikTok
 
+Phiên bản 0.4.6: nhận diện proxy theo đủ **host, port, username, password**. Cùng host:port nhưng khác username hoặc password có khóa riêng và có thể chạy song song. Proxy giống đủ thông tin xác thực vẫn dùng chung khóa; link xoay chung vẫn được bảo vệ bằng khóa xoay riêng.
+
+Kho proxy lưu được nhiều tài khoản trên cùng gateway, có nhãn username và mã cấu hình để phân biệt, không hiển thị mật khẩu. Khi nâng cấp, app chuyển khóa cũ có đủ thông tin và khôi phục các cấu hình proxy còn lưu trên tài khoản. Nếu một dòng đã bị bản cũ ghi đè trước khi gán vào tài khoản, cần nhập lại danh sách proxy và gán lại để bổ sung dòng đã mất.
+
 Phiên bản 0.4.5: sửa vòng đời profile và bộ điều phối hàng đợi. Luồng tự động đóng Chrome cả khi gặp OTP/CAPTCHA hoặc lỗi cần kiểm tra, xác nhận đóng rồi nhả toàn bộ khóa profile/proxy/link xoay. Khi GPM đóng lỗi, app thử lại và dùng CDP để đóng; hàng đợi được giữ để tự chạy tiếp khi proxy rảnh, không chuyển toàn bộ phần còn lại sang blocked rồi bỏ. Phiên tự động từ lượt trước được thu hồi nền. Profile mở thủ công vẫn giữ để thao tác tay và phải đóng trước khi dùng chung proxy.
 
 Trên Windows, app lưu PID cùng thời điểm tạo tiến trình và kiểm tra tiến trình gốc đã thoát, xử lý cả trường hợp cổng CDP báo timeout sau khi Chrome đã đóng. Nút Chạy hiển thị số tài khoản thực sự được chọn; bảng hiển thị số đã xử lý/tổng, đang chạy, chờ proxy và đang thu hồi. Với 20 luồng và 9 proxy có endpoint/link xoay độc lập, tối đa 9 profile chạy đồng thời rồi tiếp tục các profile còn lại. Sau khi cập nhật từ bản cũ, dùng **Gỡ khóa cũ** một lần nếu còn khóa không có thông tin tiến trình.

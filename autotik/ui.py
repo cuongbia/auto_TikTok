@@ -205,13 +205,16 @@ class AccountModel(QAbstractTableModel):
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.ToolTipRole and col == 11:
             return row["status"]
+        if role == Qt.ToolTipRole and col == 10:
+            proxy = parse_proxy(row["proxy"], allow_empty=True)
+            return proxy.display_name if proxy.raw else "Chưa gán"
         if role != Qt.DisplayRole:
             return None
         proxy = parse_proxy(row["proxy"], allow_empty=True)
         values = ["", "" if info.get("avatar") else "--", row["profile_name"] or "Chưa gắn",
                   row["account_id"], row["email"], info.get("username", "--"), info.get("user_id", "--"),
                   info.get("followers", "--"), info.get("following", "--"), info.get("likes", "--"),
-                  proxy.endpoint if proxy.raw else "Chưa gán", row["status"], info.get("updated", "--"),
+                  proxy.display_name if proxy.raw else "Chưa gán", row["status"], info.get("updated", "--"),
                   WORKFLOWS.get(row.get("workflow"), WORKFLOWS["full"]),
                   ("Cần khôi phục" if row.get("creation_pending") or "chưa được xác nhận" in row["status"] else "Chưa tạo") if not row["profile_id"] else "Đang chạy" if row["profile_id"] in self.busy_profiles
                   else "Đóng" if row["profile_id"] in self.open_profiles else "Mở"]
@@ -593,7 +596,7 @@ class MainWindow(QMainWindow):
         self.summary.setText(f"{len(rows)} tài khoản  |  {self.settings['threads']} luồng tối đa  |  {len({r['owner'] for r in leases})} phiên đang giữ profile/proxy")
         self.update_loading_ui()
         if hasattr(self, "proxy_list"):
-            self.proxy_list.setPlainText("\n".join(f"{p.endpoint}  |  {'Có link xoay' if p.rotate_url else 'Chưa có link xoay'}" for p in self.store.proxies()))
+            self.proxy_list.setPlainText("\n".join(f"{p.display_name}  |  {'Có link xoay' if p.rotate_url else 'Chưa có link xoay'}" for p in self.store.proxies()))
         if self.engine and self.engine.progress:
             progress = self.engine.progress
             self.summary.setText(self.summary.text() + f"\nLượt chạy: {progress['processed']}/{progress['total']} | Đang chạy {progress['running']}/{progress['threads']} | Chờ proxy {progress['waiting']} | Đang thu hồi {progress['closing']}")
@@ -737,7 +740,7 @@ class MainWindow(QMainWindow):
         if self.busy or self.update_pending or (self.engine and self.engine.running):
             raise AppError("Dừng lượt chạy/đợi thao tác trước khi thay đổi profile.")
         locked = {r["resource"] for r in self.store.leases()}
-        if any(set(resources_for(a)) & locked for a in accounts if a["profile_id"]):
+        if any(self.store.conflict_resources(resources_for(a)) & locked for a in accounts if a["profile_id"]):
             raise AppError("Profile/proxy đang được giữ. Nếu đã đóng hết Chrome, bấm Gỡ khóa cũ ở trang Tài khoản rồi thử lại.")
 
     def unlock_old_leases(self):
@@ -890,7 +893,7 @@ class MainWindow(QMainWindow):
             specs = self.store.proxies()
             if not specs:
                 raise AppError("Nhập proxy vào kho trước.")
-            choices = ["Gán lần lượt toàn bộ kho"] + [p.endpoint for p in specs]
+            choices = ["Gán lần lượt toàn bộ kho"] + [p.display_name for p in specs]
             choice, ok = QInputDialog.getItem(self, "Chọn proxy", "Áp dụng cho các tài khoản đã chọn", choices, 0, False)
             if not ok:
                 return
@@ -1011,7 +1014,7 @@ class MainWindow(QMainWindow):
             spec = parse_proxy(a["proxy"], allow_empty=True)
             QMessageBox.information(self, "Thông tin tài khoản", "\n".join([
                 "ID nhập: " + a["account_id"], "Email đăng nhập: " + a["email"],
-                "Profile: " + (a["profile_name"] or "Chưa gắn"), "Proxy: " + (spec.endpoint if spec.raw else "Chưa gán"),
+                "Profile: " + (a["profile_name"] or "Chưa gắn"), "Proxy: " + (spec.display_name if spec.raw else "Chưa gán"),
                 "Link xoay: " + ("Đã lưu riêng trong app" if spec.rotate_url else "Chưa có"),
                 "Thư mục riêng: " + (a["media_dir"] or "Dùng thư mục chung"),
                 "Trạng thái: " + a["status"]]))

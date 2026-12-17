@@ -146,3 +146,41 @@ class SchedulerLifecycleTests(unittest.TestCase):
         close.assert_called_once()
         self.assertCountEqual(starts, [a["key"] for a in accounts])
         self.assertEqual(self.store.leases(), [])
+
+    def test_same_ip_port_different_credentials_run_in_parallel(self):
+        accounts = self.accounts(9, 3)
+        configs = ["gateway.example:8080:user-a:demo-pass-a", "gateway.example:8080:user-b:demo-pass-a",
+                   "gateway.example:8080:user-a:demo-pass-b"]
+        for i, account in enumerate(accounts):
+            self.store.update(account["key"], proxy=configs[i % 3])
+        accounts = self.store.accounts()
+        guard, gate = threading.Lock(), threading.Event()
+        active, started, errors, peak = set(), [], [], [0]
+        class Workload(Engine):
+            def _worker_run(inner, account, job, mode, slot):
+                identity = parse_proxy(account["proxy"]).identity
+                inner.store.job(job, "running")
+                with guard:
+                    if identity in active:
+                        errors.append(identity)
+                    active.add(identity)
+                    started.append(account["key"])
+                    peak[0] = max(peak[0], len(active))
+                    if len(active) == 3:
+                        gate.set()
+                try:
+                    self.assertTrue(gate.wait(3))
+                    time.sleep(.01)
+                    inner.store.job(job, "completed")
+                finally:
+                    with guard:
+                        active.remove(identity)
+                    inner.store.release(job)
+        engine = Workload(self.store, dict(DEFAULT_SETTINGS, threads=20), lambda *a: None, lambda: None)
+        with patch("autotik.engine.stop_profile"):
+            engine.start(accounts, "info")
+            self.wait_finished(engine)
+        self.assertEqual(peak[0], 3)
+        self.assertEqual(errors, [])
+        self.assertCountEqual(started, [a["key"] for a in accounts])
+        self.assertEqual(self.store.leases(), [])

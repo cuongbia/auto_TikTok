@@ -156,6 +156,20 @@ class AccountUITests(unittest.TestCase):
         self.assertEqual(len(self.window.selected()), 3)
         self.assertIn("3", self.window.run_button.text())
 
+    def test_proxy_choices_distinguish_gateway_users_without_passwords(self):
+        from autotik.models import parse_proxy
+        proxies = [parse_proxy("gateway.example:8080:user-a:private-demo-a"),
+                   parse_proxy("gateway.example:8080:user-b:private-demo-b")]
+        self.store.add_proxies(proxies)
+        self.window.model.checked.add(self.store.accounts()[0]["key"])
+        with patch("autotik.ui.QInputDialog.getItem", return_value=("", False)) as dialog:
+            self.window.assign_proxies()
+        labels = dialog.call_args.args[3]
+        self.assertNotEqual(labels[1], labels[2])
+        self.assertIn("user-a", labels[1])
+        self.assertIn("user-b", labels[2])
+        self.assertNotIn("private-demo", " ".join(labels))
+
     def test_process_exit_releases_session_even_if_debug_port_is_unreachable(self):
         self.store.acquire(["profile:p0", "proxy:direct"], "manual:old")
         identity = {"pid": 123, "created": 111}

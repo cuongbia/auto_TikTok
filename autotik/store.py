@@ -17,12 +17,14 @@ class Store:
         self.guard = threading.RLock()
         self.creating_profiles = set()
         self.closing_owners = set()
+        self.proxy_aliases = {}
         self.db = sqlite3.connect(str(path), check_same_thread=False, timeout=15)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
             PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS schema_migrations(name TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS accounts(
                 key TEXT PRIMARY KEY, account_id TEXT NOT NULL, email TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 secret TEXT NOT NULL, profile_id TEXT NOT NULL DEFAULT '', profile_name TEXT NOT NULL DEFAULT '',
@@ -70,6 +72,7 @@ class Store:
         self.db.execute("UPDATE media_cleanup SET state='pending' WHERE state='working'")
         self.db.execute("UPDATE profile_deletions SET state='pending' WHERE state='working'")
         self.db.commit()
+        self._migrate_proxy_identity()
         bootstrap = self.path.parent / "mail-bootstrap.enc"
         if bootstrap.is_file():
             self.save_settings({"mail_api_key": self.vault.unseal(bootstrap.read_text(encoding="ascii"))})
@@ -83,6 +86,56 @@ class Store:
     def close(self):
         with self.guard:
             self.db.close()
+
+    def _remember_proxy(self, spec):
+        if spec.raw:
+            with self.guard:
+                self.proxy_aliases[spec.locks[0]] = "proxy:" + spec.endpoint
+
+    def conflict_resources(self, resources):
+        with self.guard:
+            return set(resources) | {self.proxy_aliases[r] for r in resources if r in self.proxy_aliases}
+
+    def _migrate_proxy_identity(self):
+        """Recover credential variants that the previous endpoint-only inventory overwrote."""
+        with self.guard, self.db:
+            old = list(self.db.execute("SELECT key,secret FROM proxies ORDER BY rowid"))
+            accounts = list(self.db.execute("SELECT profile_id,proxy_secret FROM accounts WHERE proxy_secret!=''"))
+            records = []
+            by_profile = {}
+            for row in old:
+                spec = parse_proxy(self.vault.unseal(row["secret"]), allow_empty=True)
+                if spec.raw:
+                    records.append((spec, row["secret"]))
+                    self._remember_proxy(spec)
+            for row in accounts:
+                spec = parse_proxy(self.vault.unseal(row["proxy_secret"]), allow_empty=True)
+                if spec.raw:
+                    records.append((spec, row["proxy_secret"]))
+                    self._remember_proxy(spec)
+                    if row["profile_id"]:
+                        by_profile[row["profile_id"]] = spec
+            if self.db.execute("SELECT 1 FROM schema_migrations WHERE name='proxy_credentials_v2'").fetchone():
+                return
+            for spec, encoded in records:
+                self.db.execute("INSERT OR IGNORE INTO proxies VALUES(?,?)", (spec.storage_key, encoded))
+            for row in old:
+                spec = parse_proxy(self.vault.unseal(row["secret"]), allow_empty=True)
+                if row["key"] != spec.storage_key:
+                    self.db.execute("DELETE FROM proxies WHERE key=?", (row["key"],))
+            leases = list(self.db.execute("SELECT * FROM leases"))
+            for lease in leases:
+                profiles = [r[0][8:] for r in leases if r["owner"] == lease["owner"] and r["resource"].startswith("profile:")]
+                for pid in profiles:
+                    spec = by_profile.get(pid)
+                    if not spec or lease["resource"] != "proxy:" + spec.endpoint:
+                        continue
+                    existing = self.db.execute("SELECT owner FROM leases WHERE resource=?", (spec.locks[0],)).fetchone()
+                    if existing and existing[0] != lease["owner"]:
+                        continue
+                    self.db.execute("INSERT OR IGNORE INTO leases VALUES(?,?)", (spec.locks[0], lease["owner"]))
+                    self.db.execute("DELETE FROM leases WHERE resource=? AND owner=?", (lease["resource"], lease["owner"]))
+            self.db.execute("INSERT INTO schema_migrations VALUES('proxy_credentials_v2')")
 
     def settings(self):
         with self.guard:
@@ -131,6 +184,7 @@ class Store:
         if not fields or set(fields) - allowed:
             raise ValueError("Invalid account fields")
         if "proxy" in fields:
+            self._remember_proxy(parse_proxy(fields["proxy"], allow_empty=True))
             fields["proxy_secret"] = self.vault.seal(fields.pop("proxy"))
         if "info" in fields:
             fields["info"] = json.dumps(fields["info"], ensure_ascii=False)
@@ -144,16 +198,17 @@ class Store:
     def add_proxies(self, proxies):
         with self.guard, self.db:
             for spec in proxies:
+                self._remember_proxy(spec)
                 self.db.execute("INSERT OR REPLACE INTO proxies VALUES(?,?)",
-                                (spec.endpoint, self.vault.seal(spec.raw + ("|" + spec.rotate_url if spec.rotate_url else ""))))
+                                (spec.storage_key, self.vault.seal(spec.raw + ("|" + spec.rotate_url if spec.rotate_url else ""))))
 
     def proxies(self):
         with self.guard:
-            return [parse_proxy(self.vault.unseal(r[0])) for r in self.db.execute("SELECT secret FROM proxies ORDER BY key")]
+            return [parse_proxy(self.vault.unseal(r[0])) for r in self.db.execute("SELECT secret FROM proxies ORDER BY rowid")]
 
     def acquire(self, resources, owner):
         with self.guard, self.db:
-            if any(self.db.execute("SELECT 1 FROM leases WHERE resource=?", (r,)).fetchone() for r in resources):
+            if any(self.db.execute("SELECT 1 FROM leases WHERE resource=?", (r,)).fetchone() for r in self.conflict_resources(resources)):
                 return False
             self.db.executemany("INSERT INTO leases VALUES(?,?)", ((r, owner) for r in resources))
             return True

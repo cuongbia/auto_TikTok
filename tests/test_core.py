@@ -81,7 +81,7 @@ class ParsingTests(unittest.TestCase):
         b = parse_proxy("host.example:8080:two:other|https://rotate.example/reset?key=y")
         self.assertEqual(a.raw, "host.example:8080:one:pass")
         self.assertEqual(a.endpoint, b.endpoint)
-        self.assertEqual(a.locks[0], b.locks[0])
+        self.assertNotEqual(a.locks[0], b.locks[0])
         self.assertNotIn("https", a.raw)
         self.assertNotIn("key=x", a.locks[1])
 
@@ -140,8 +140,9 @@ class StoreTests(unittest.TestCase):
         a = dict(self.account, profile_id="p1", proxy="1.2.3.4:80:a:b|https://rotate.example/a")
         b = dict(self.account, profile_id="p2", proxy="1.2.3.4:80:c:d|https://rotate.example/b")
         self.assertTrue(self.store.acquire(resources_for(a), "one"))
-        self.assertFalse(self.store.acquire(resources_for(b), "two"))
+        self.assertTrue(self.store.acquire(resources_for(b), "two"))
         self.store.release("one")
+        self.store.release("two")
         self.assertTrue(self.store.acquire(resources_for(b), "two"))
 
     def test_shared_rotation_url_is_locked(self):

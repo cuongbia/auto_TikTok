@@ -215,7 +215,7 @@ class Engine:
                                          "waiting": 0, "closing": 0, "threads": threads}
                         self.notify("", f"Đã xử lý {total}/{total} profile; lượt chạy đã kết thúc")
                         break
-                    wanted = {r for account, _ in pending for r in resources_for(account)}
+                    wanted = {r for account, _ in pending for r in self.store.conflict_resources(resources_for(account))}
                     recovering = set(closing.values())
                     for snapshot in snapshots:
                         owner = snapshot["owner"]
