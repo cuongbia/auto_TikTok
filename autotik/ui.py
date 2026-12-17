@@ -100,6 +100,7 @@ def button(text, callback, role=None, tooltip=None):
 
 class TaskSignals(QObject):
     result = Signal(object)
+    progress = Signal(object)
     error = Signal(str)
     finished = Signal()
 
@@ -232,6 +233,8 @@ class MainWindow(QMainWindow):
         self.downloaded_update = None
         self.monitor_busy = False
         self.deletion_busy = False
+        self.deletion_progress = None
+        self.deletion_has_profiles = False
         self.closing = False
         self.closed_observations = {}
         self.setWindowTitle("auto_TikTok")
@@ -288,6 +291,8 @@ class MainWindow(QMainWindow):
         indicator_layout.setContentsMargins(4, 0, 4, 0)
         self.loading_spinner = LoadingSpinner()
         self.loading_label = QLabel("Đang xử lý…")
+        self.loading_label.setTextFormat(Qt.PlainText)
+        self.loading_label.setMaximumWidth(800)
         indicator_layout.addWidget(self.loading_spinner)
         indicator_layout.addWidget(self.loading_label)
         self.loading_stop = button("Dừng lượt chạy", self.stop, "danger")
@@ -630,6 +635,32 @@ class MainWindow(QMainWindow):
         self.centralWidget().setEnabled(not blocking)
         self.centralWidget().setCursor(Qt.WaitCursor if blocking else Qt.ArrowCursor)
         self.loading_stop.setVisible(blocking and running and not self.installing_update)
+        if self.deletion_busy:
+            self.render_deletion_progress()
+
+    def render_deletion_progress(self):
+        if not self.deletion_has_profiles:
+            text = "Đang dọn video đã đăng…"
+        elif self.deletion_progress:
+            value = self.deletion_progress
+            if value["phase"] == "cleanup":
+                text = f"Đã xử lý {value['current']}/{value['total']} profile; đang dọn video đã đăng…"
+                self.loading_label.setText(text)
+                self.loading_label.setToolTip(text)
+                return
+            phases = {"checking": "Đang đối chiếu profile", "deleting": "Đang xóa profile",
+                      "deleted": "Đã xóa profile", "absent": "Profile không còn trên GPM",
+                      "waiting": "Chưa hoàn tất, chờ thử lại"}
+            text = f"{phases.get(value['phase'], 'Đang xử lý')} {value['current']}/{value['total']} — {value['name']}"
+        else:
+            text = "Đang đối chiếu danh sách profile…"
+        self.loading_label.setText(text)
+        self.loading_label.setToolTip(text)
+
+    def deletion_update(self, value):
+        self.deletion_progress = value
+        if self.deletion_busy:
+            self.render_deletion_progress()
 
     def import_accounts(self):
         if self.busy or self.update_pending or (self.engine and self.engine.running):
@@ -772,24 +803,39 @@ class MainWindow(QMainWindow):
     def flush_profile_deletions(self):
         if self.closing or self.deletion_busy or self.busy or self.update_pending or self.installing_update:
             return
-        if not self.store.profile_deletion_requests() and not self.store.pending_cleanup():
+        requests = self.store.profile_deletion_requests()
+        if not requests and not self.store.pending_cleanup():
             return
+        self.deletion_has_profiles = bool(requests)
+        self.deletion_progress = {"current": 0, "total": len(requests), "completed": 0,
+                                  "phase": "checking", "name": "Đọc danh sách GPM"} if requests else None
         self.deletion_busy = True
         self.update_loading_ui()
         settings = dict(self.settings)
         busy_accounts = self.engine.active_accounts() if self.engine else set()
-        task = Task(lambda: Profiles(self.store, settings).process_deletions(busy_accounts=busy_accounts))
+        request_ids = [r["id"] for r in requests]
+        task = Task(lambda: Profiles(self.store, settings).process_deletions(
+            request_ids=request_ids, busy_accounts=busy_accounts, progress=task.signals.progress.emit))
         self.tasks.add(task)
         def result(value):
+            progress = self.deletion_progress
+            counts = f"{progress['current']}/{progress['total']}" if progress else "0/0"
+            if self.deletion_has_profiles:
+                self.statusBar().showMessage(f"Đã xử lý {counts}; hoàn tất {value['done']} yêu cầu, còn {value['pending']} chờ thử lại.")
+                return
             if value["pending"]:
                 self.statusBar().showMessage("Tài khoản đã xóa. Còn profile GPM đang dọn nền; app sẽ tự tiếp tục khi kết nối sẵn sàng.")
             elif value["done"]:
                 self.statusBar().showMessage("Đã xóa xong tài khoản và profile tương ứng trên GPM.")
         def finished():
             self.deletion_busy = False
+            self.deletion_progress = None
+            self.deletion_has_profiles = False
             self.update_loading_ui()
             self.tasks.discard(task)
         task.signals.result.connect(result)
+        task.signals.progress.connect(self.deletion_update)
+        task.signals.error.connect(self.error)
         task.signals.finished.connect(finished)
         QThreadPool.globalInstance().start(task)
 

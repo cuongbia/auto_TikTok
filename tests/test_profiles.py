@@ -99,6 +99,55 @@ class ProfileTests(unittest.TestCase):
         self.assertIsNone(self.store.account(account["key"]))
         self.assertEqual(result, {"done": 1, "pending": 0})
 
+    def test_empty_gpm_finishes_100_deletion_requests_with_one_listing(self):
+        self.store.import_accounts([parse_account(f"gone{i}|gone{i}@example.com|pass") for i in range(100)])
+        for i, account in enumerate(self.store.accounts()):
+            self.store.update(account["key"], profile_id=f"gone-{i}")
+            self.store.request_profile_delete(self.store.account(account["key"]), DEFAULT_SETTINGS)
+        events = []
+        self.assertEqual(self.service.process_deletions(progress=events.append), {"done": 100, "pending": 0})
+        self.gpm.profiles.assert_called_once()
+        self.gpm.close.assert_not_called()
+        self.gpm.delete.assert_not_called()
+        self.assertEqual(events[-1]["current"], 100)
+        self.assertEqual(events[-1]["total"], 100)
+        self.assertEqual(events[-1]["phase"], "absent")
+        self.assertEqual(self.store.profile_deletion_requests(), [])
+
+    def test_absent_profile_finishes_even_when_old_cdp_is_unreachable(self):
+        account = self.account()
+        self.store.acquire(["profile:p1"], "manual:old")
+        self.store.save_session("p1", "http://127.0.0.1:12345")
+        self.gpm.cdp_state.return_value = "unknown"
+        self.gpm.close.side_effect = AppError("profile not found")
+        self.assertEqual(self.service.delete(account), {"done": 1, "pending": 0})
+        self.gpm.close.assert_not_called()
+        self.assertTrue(self.store.leases())
+        self.assertEqual(self.store.db.execute("SELECT state FROM profile_deletions").fetchone()[0], "done")
+
+    def test_offline_batch_checks_connection_once_and_keeps_retry_requests(self):
+        self.store.import_accounts(self.credentials)
+        for account in self.store.accounts():
+            self.store.request_profile_delete(account, DEFAULT_SETTINGS)
+        self.gpm.detect.side_effect = AppError("offline")
+        events = []
+        self.assertEqual(self.service.process_deletions(progress=events.append), {"done": 0, "pending": 2})
+        self.gpm.detect.assert_called_once()
+        self.assertEqual(events[-1]["phase"], "waiting")
+        self.assertEqual(events[-1]["current"], 2)
+
+    def test_duplicate_profiles_report_each_actual_target(self):
+        self.store.import_accounts(self.credentials[:1])
+        self.store.request_profile_delete(self.store.accounts()[0], DEFAULT_SETTINGS)
+        self.gpm.profiles.side_effect = [
+            [{"id": "x", "name": "one"}, {"id": "y", "name": "one"}],
+            [{"id": "y", "name": "one"}], []]
+        events = []
+        self.assertEqual(self.service.process_deletions(progress=events.append)["done"], 1)
+        deleting = [v for v in events if v["phase"] == "deleting"]
+        self.assertEqual([(v["current"], v["total"], v["name"]) for v in deleting],
+                         [(1, 2, "one (x)"), (2, 2, "one (y)")])
+
     def test_gpm_delete_failure_keeps_background_request_not_account_row(self):
         account = self.account()
         self.gpm.profiles.return_value = [{"id": "p1", "name": "one"}]

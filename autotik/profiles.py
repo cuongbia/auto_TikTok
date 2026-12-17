@@ -175,19 +175,40 @@ class Profiles:
         request = self.store.request_profile_delete(account, self.settings)
         return self.process_deletions([request])
 
-    def process_deletions(self, request_ids=None, busy_accounts=()):
+    def process_deletions(self, request_ids=None, busy_accounts=(), progress=None):
         result = {"done": 0, "pending": 0}
-        for request in self.store.profile_deletion_requests(request_ids):
+        requests = self.store.profile_deletion_requests(request_ids)
+        snapshots = {}
+        completed, total = 0, len(requests)
+        def report(request, phase, name=None, finished=False):
+            if progress:
+                progress({"current": completed if finished else completed + 1,
+                          "total": total, "completed": completed, "phase": phase,
+                          "name": name or request["profile_name"] or request["account_id"] or request["profile_id"]})
+        for request in requests:
+            targets, request_completed = [], 0
+            report(request, "checking")
             if request["account_key"] in busy_accounts or not self.store.claim_profile_deletion(request):
                 result["pending"] += 1
+                completed += 1
+                report(request, "waiting", finished=True)
                 continue
             settings = dict(self.settings, gpm_url=request["endpoint"], gpm_path=request["gpm_path"], gpm_mode=request["gpm_mode"])
             same_target = all(settings[k] == self.settings.get(k, "") for k in ("gpm_url", "gpm_path", "gpm_mode"))
             try:
-                client = self.gpm if self.injected_gpm or same_target else GPM(settings)
-                client.detect()
-                client.check_target()
-                profiles = client.profiles()
+                target = (request["endpoint"], request["gpm_path"], request["gpm_mode"])
+                if target not in snapshots:
+                    try:
+                        client = self.gpm if self.injected_gpm or same_target else GPM(settings)
+                        client.detect()
+                        client.check_target()
+                        snapshots[target] = (client, client.profiles())
+                    except Exception as exc:
+                        # An unavailable API must not cost one timeout per queued row.
+                        snapshots[target] = exc
+                if isinstance(snapshots[target], Exception):
+                    raise snapshots[target]
+                client, profiles = snapshots[target]
                 excluded = set(json.loads(request["excluded_ids"]))
                 currently_bound = {a["profile_id"] for a in self.store.accounts() if a["profile_id"]}
                 if request["profile_id"] and request["profile_id"] in currently_bound:
@@ -196,8 +217,11 @@ class Profiles:
                 names = {request["account_id"], request["profile_name"]} - {""}
                 targets = [p for p in profiles if str(p["id"]) == request["profile_id"]
                            or (str(p["id"]) not in excluded and self._name(p) in names)]
+                total += max(0, len(targets) - 1)
                 for profile in targets:
                     pid = str(profile["id"])
+                    display = f"{self._name(profile)} ({pid})" if self._name(profile) else pid
+                    report(request, "deleting", display)
                     cdp = self.store.session(pid)
                     owners = {r["owner"] for r in self.store.leases() if r["resource"] == "profile:" + pid}
                     try:
@@ -206,27 +230,42 @@ class Profiles:
                         if cdp and client.cdp_state(cdp) != "closed":
                             raise
                     client.delete(pid)
-                    if any(str(p["id"]) == pid for p in client.profiles()):
+                    remaining = client.profiles()
+                    snapshots[target] = (client, remaining)
+                    if any(str(p["id"]) == pid for p in remaining):
                         raise AppError("GPM chưa hoàn tất xóa; yêu cầu được giữ để tiếp tục tự động")
                     self.store.remove_session(pid)
                     for owner in owners:
                         self.store.release(owner)
+                    completed += 1
+                    request_completed += 1
+                    report(request, "deleted", display, finished=True)
                 pid = request["profile_id"]
                 if pid and not any(str(p["id"]) == pid for p in targets):
                     cdp = self.store.session(pid)
-                    if cdp and client.cdp_state(cdp) != "closed":
-                        client.close(pid, cdp=cdp)
-                    self.store.remove_session(pid)
-                    owners = {r["owner"] for r in self.store.leases() if r["resource"] == "profile:" + pid}
-                    for owner in owners:
-                        self.store.release(owner)
+                    # The successful listing already proves the GPM profile is gone.
+                    # A stale/unreachable CDP endpoint must not keep deletion pending.
+                    # Keep any uncertain browser lease for the separate session monitor.
+                    if not cdp or client.cdp_state(cdp) == "closed":
+                        self.store.remove_session(pid)
+                        owners = {r["owner"] for r in self.store.leases() if r["resource"] == "profile:" + pid}
+                        for owner in owners:
+                            self.store.release(owner)
                 self.store.profile_deletion_result(request["id"], True)
                 result["done"] += 1
+                if not targets:
+                    completed += 1
+                    report(request, "absent", finished=True)
             except Exception:
                 self.store.profile_deletion_result(request["id"], False, "Chờ GPM kết nối/hoàn tất xóa; tự thử lại, không cần khôi phục liên kết")
                 result["pending"] += 1
+                completed += max(1, len(targets) - request_completed)
+                report(request, "waiting", finished=True)
         from .media import cleanup_posted_videos
         try:
+            if progress and self.store.pending_cleanup():
+                progress({"current": completed, "completed": completed, "total": total,
+                          "phase": "cleanup", "name": "Video đã đăng"})
             cleanup_posted_videos(self.store)
         except Exception:
             pass

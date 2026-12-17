@@ -124,6 +124,38 @@ class AccountUITests(unittest.TestCase):
         self.window.refresh()
         self.assertEqual(self.window.model.index(0, 14).data(), "Mở")
 
+    def test_deletion_indicator_shows_count_and_profile_name(self):
+        self.window.deletion_busy = True
+        self.window.deletion_has_profiles = True
+        self.window.deletion_update({"current": 2, "total": 100, "completed": 1,
+                                     "phase": "deleting", "name": "profile_test (p2)"})
+        self.window.update_loading_ui()
+        self.assertIn("2/100", self.window.loading_label.text())
+        self.assertIn("profile_test (p2)", self.window.loading_label.text())
+        self.window.deletion_busy = False
+        self.window.update_loading_ui()
+
+    def test_empty_gpm_stops_loading_after_reconciliation(self):
+        account = self.store.accounts()[0]
+        self.store.request_profile_delete(account, self.window.settings)
+        with patch("autotik.profiles.GPM") as client:
+            client.return_value.profiles.return_value = []
+            self.window.flush_profile_deletions()
+            self.wait_for_idle()
+        self.assertFalse(self.window.loading_indicator.isVisible())
+        self.assertTrue(self.window.centralWidget().isEnabled())
+        self.assertIn("1/1", self.window.statusBar().currentMessage())
+        self.assertEqual(self.store.profile_deletion_requests(), [])
+
+    def test_media_cleanup_is_not_labelled_as_profile_deletion(self):
+        self.window.deletion_busy = True
+        self.window.deletion_has_profiles = False
+        self.window.update_loading_ui()
+        self.assertIn("video", self.window.loading_label.text())
+        self.assertNotIn("profile", self.window.loading_label.text())
+        self.window.deletion_busy = False
+        self.window.update_loading_ui()
+
     def test_external_close_changes_button_to_open_and_releases_lease(self):
         self.store.acquire(["profile:p0"], "manual:test")
         self.store.save_session("p0", "http://127.0.0.1:12345")

@@ -1,4 +1,10 @@
-# Kiểm chứng bản 0.4.2
+# Kiểm chứng bản 0.4.3
+
+Toàn bộ 168 kiểm tra đã qua: 44 profile, 22 UI và 102 core/browser/reference/update.
+
+Ngày 17/12/2026: kiểm tra 100 yêu cầu có profile đã mất trên GPM hoàn tất với đúng một lần đọc danh sách, không gọi đóng/xóa lại. API ngoại tuyến chỉ được thử kết nối một lần mỗi cấu hình trong một lượt; yêu cầu giữ lại để thử sau. Profile đã mất không bị giữ xóa treo bởi CDP không xác định, nhưng khóa phiên chưa chắc chắn vẫn được bảo toàn cho bộ theo dõi. Kiểm tra tiến độ từng profile trùng tên bằng ID, nhãn `2/100`, loading kết thúc sau đối chiếu và nhãn dọn video riêng.
+
+## Lịch sử 0.4.2
 
 Ngày 17/12/2026: 161 kiểm tra đã qua (51 core, 19 UI, 91 browser/profile/reference/update). Đã kiểm tra API key che ký tự, lưu mã hóa và đọc lại; kiểm tra mail dùng key vừa nhập; OTP thiếu key có hướng dẫn cụ thể. UI kiểm tra spinner hoạt động, ngăn bấm lặp, mở lại giao diện sau thành công/lỗi, giữ nút Dừng khi xóa trong lúc chạy. Kiểm tra đóng Chrome đổi nút Đóng thành Mở và giải phóng khóa khi xác nhận; timeout mạng vẫn giữ phiên. Chưa xác minh hộp thư thật trên máy khác.
 
