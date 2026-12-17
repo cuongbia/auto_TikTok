@@ -37,7 +37,7 @@ def digest_file(path, check=lambda: None):
 
 
 def reserve_media(store, account, settings, job_id, check=lambda: None):
-    location = account.get("media_dir") or settings["media_dir"]
+    location = settings["media_dir"]
     if not location or not Path(location).is_dir():
         raise AppError("Chưa chọn thư mục nội dung hợp lệ.")
     root = Path(location)

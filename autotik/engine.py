@@ -76,21 +76,22 @@ def rotate_proxy(spec, http=None):
         # One request only. Never send browser proxy credentials as URL parameters.
         response = (http or requests).get(spec.rotate_url, timeout=(5, 30), allow_redirects=False)
         if not 200 <= response.status_code < 300:
-            raise AppError("API xoay proxy trả lỗi HTTP. Tác vụ chưa được chạy.")
+            raise AppError(f"API xoay proxy trả lỗi HTTP {response.status_code}.")
         try:
             data = response.json()
         except ValueError:
             data = None
         if isinstance(data, dict):
-            failed = (data.get("success") is False or data.get("status") is False
-                      or str(data.get("status", "")).lower() in {"error", "failed", "fail"}
-                      or bool(data.get("error")))
+            error = data.get("error")
+            failed = (str(data.get("success", "")).strip().lower() in {"false", "0"}
+                      or str(data.get("status", "")).strip().lower() in {"false", "error", "failed", "fail"}
+                      or (bool(error) and str(error).strip().lower() not in {"", "0", "false", "none", "null"}))
             if failed:
-                raise AppError("API báo xoay proxy thất bại. Tác vụ chưa được chạy.")
+                raise AppError("API báo xoay proxy thất bại.")
         elif response.text.strip().lower() in {"false", "error", "failed"}:
-            raise AppError("API báo xoay proxy thất bại. Tác vụ chưa được chạy.")
+            raise AppError("API báo xoay proxy thất bại.")
     except requests.RequestException:
-        raise AppError("Không xác nhận được yêu cầu xoay proxy. Chưa chạy tác vụ; không tự gửi lại lệnh xoay.") from None
+        raise AppError("Không xác nhận được yêu cầu xoay proxy.") from None
 
 
 class Engine:
@@ -330,7 +331,14 @@ class Engine:
                 previous_cdp, attempted_open, opened = None, False, False
             if has_actions:
                 report("Đang xoay proxy")
-                rotate_proxy(spec)
+                try:
+                    rotate_proxy(spec)
+                except AppError as exc:
+                    if not spec.raw or not spec.rotate_url:
+                        raise
+                    warning = f"{exc} Tiếp tục dùng proxy đã gán, IP có thể chưa đổi."
+                    self.store.record_error(key, "rotate", warning)
+                    report(warning)
                 delay = random.uniform(5, 10)
                 report(f"Đợi proxy ổn định {delay:.1f}s")
                 self.control.wait(delay)

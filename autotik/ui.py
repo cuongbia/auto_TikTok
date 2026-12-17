@@ -127,9 +127,25 @@ class Bridge(QObject):
     finished = Signal()
 
 
+def counter_value(raw):
+    text = str(raw).strip().replace(" ", "").upper()
+    match = re.fullmatch(r"(\d+(?:[.,]\d+)?)([KMB])", text)
+    if len(text) > 24:
+        return None
+    if match:
+        return round(float(match[1].replace(",", ".")) * {"K": 1000, "M": 10**6, "B": 10**9}[match[2]])
+    digits = text.replace(",", "").replace(".", "")
+    return int(digits) if digits.isdecimal() else None
+
+
+def has_tiktok_id(row):
+    return str(row["info"].get("username") or "").strip().lstrip("@") not in ("", "--")
+
+
 class AccountModel(QAbstractTableModel):
     HEADERS = ["Chọn", "Avatar", "Profile", "ID nhập", "Email đăng nhập", "TikTok ID", "ID số",
-               "Follower", "Following", "Tổng tim", "Proxy", "Trạng thái", "Cập nhật", "Quy trình", "Mở/Đóng"]
+               "Follower", "Following", "Tổng tim", "Proxy", "Trạng thái", "Cập nhật", "Quy trình", "Mở/Đóng",
+               "Video hôm nay"]
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -138,14 +154,18 @@ class AccountModel(QAbstractTableModel):
         self.requested = set()
         self.query = ""
         self.all_rows = []
+        self.filtered = []
+        self.page = self.page_size = 0
+        self.pages = 1
+        self.filters = {}
         self.open_profiles = set()
         self.busy_profiles = set()
 
     def refresh(self, rows):
         self.all_rows = rows
-        self.apply_filter(self.query)
         existing = {r["key"] for r in rows}
         self.checked.intersection_update(existing)
+        self.apply_filter()
         for row in rows:
             url = row["info"].get("avatar")
             if url and url not in self.requested and url.startswith("https://"):
@@ -164,11 +184,35 @@ class AccountModel(QAbstractTableModel):
                     self.dataChanged.emit(self.index(0, 1), self.index(len(self.rows) - 1, 1), [Qt.DecorationRole])
         reply.deleteLater()
 
-    def apply_filter(self, query):
-        self.query = query.lower()
+    def matches(self, row):
+        f = self.filters
+        if f.get("no_proxy") and row["proxy"]:
+            return False
+        if f.get("no_login") and has_tiktok_id(row):
+            return False
+        if f.get("no_video") and row.get("videos", 0):
+            return False
+        if f.get("no_today") and row.get("videos_today", 0):
+            return False
+        for field in ("followers", "likes"):
+            low, high = f.get(field + "_min"), f.get(field + "_max")
+            if low is not None or high is not None:
+                value = counter_value(row["info"].get(field))
+                if value is None or (low is not None and value < low) or (high is not None and value > high):
+                    return False
+        return not self.query or self.query in " ".join(str(row.get(k, "")) for k in
+            ("account_id", "email", "profile_name", "status")).lower() or self.query in str(row["info"].get("username", "")).lower()
+
+    def apply_filter(self, query=None):
+        if query is not None:
+            self.query = query.strip().lower()
+            self.page = 0
         self.beginResetModel()
-        self.rows = [r for r in self.all_rows if self.query in " ".join(str(r.get(k, "")) for k in
-                    ("account_id", "email", "profile_name", "status")).lower() or self.query in str(r["info"].get("username", "")).lower()]
+        self.filtered = [r for r in self.all_rows if self.matches(r)]
+        size = self.page_size or max(1, len(self.filtered))
+        self.pages = max(1, (len(self.filtered) + size - 1) // size)
+        self.page = max(0, min(self.page, self.pages - 1))
+        self.rows = self.filtered[self.page * size:(self.page + 1) * size]
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):
@@ -179,7 +223,7 @@ class AccountModel(QAbstractTableModel):
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if role == Qt.DisplayRole:
-            return self.HEADERS[section] if orientation == Qt.Horizontal else section + 1
+            return self.HEADERS[section] if orientation == Qt.Horizontal else self.page * self.page_size + section + 1
 
     def flags(self, index):
         flags = super().flags(index)
@@ -202,8 +246,14 @@ class AccountModel(QAbstractTableModel):
             return Qt.Checked if row["key"] in self.checked else Qt.Unchecked
         if role == Qt.DecorationRole and col == 1:
             return self.avatars.get(info.get("avatar", ""))
-        if role == Qt.TextAlignmentRole and col in (7, 8, 9):
+        if role == Qt.TextAlignmentRole and col in (7, 8, 9, 15):
             return int(Qt.AlignRight | Qt.AlignVCenter)
+        if role == Qt.ToolTipRole and col == 15:
+            return f"Hôm nay có {row.get('posts_today', 0)} bài đã xác nhận, gồm {row.get('videos_today', 0)} video."
+        if role == Qt.ToolTipRole and col == 5:
+            return "Đã đăng nhập" if has_tiktok_id(row) else "Chưa lấy được TikTok ID"
+        if role == Qt.ForegroundRole and col == 5 and has_tiktok_id(row):
+            return QColor("#00856b" if self.parent().settings["theme"] == "light" else "#63dfcd")
         if role == Qt.ToolTipRole and col == 11:
             return row["status"]
         if role == Qt.ToolTipRole and col == 10:
@@ -215,10 +265,12 @@ class AccountModel(QAbstractTableModel):
         values = ["", "" if info.get("avatar") else "--", row["profile_name"] or "Chưa gắn",
                   row["account_id"], row["email"], info.get("username", "--"), info.get("user_id", "--"),
                   info.get("followers", "--"), info.get("following", "--"), info.get("likes", "--"),
-                  proxy.display_name if proxy.raw else "Chưa gán", row["status"], info.get("updated", "--"),
+                  proxy.display_name if proxy.raw else "Chưa gán",
+                  "Đã đăng nhập" if has_tiktok_id(row) and row["status"] in ("Sẵn sàng", "Hoàn tất", "Profile đã đóng") else row["status"],
+                  info.get("updated", "--"),
                   WORKFLOWS.get(row.get("workflow"), WORKFLOWS["full"]),
                   ("Cần khôi phục" if row.get("creation_pending") or "chưa được xác nhận" in row["status"] else "Chưa tạo") if not row["profile_id"] else "Đang chạy" if row["profile_id"] in self.busy_profiles
-                  else "Đóng" if row["profile_id"] in self.open_profiles else "Mở"]
+                  else "Đóng" if row["profile_id"] in self.open_profiles else "Mở", row.get("videos_today", 0)]
         return str(values[col])
 
 
@@ -345,7 +397,11 @@ class MainWindow(QMainWindow):
             button("Xuất dữ liệu", self.export_accounts), button("Gỡ khóa cũ", self.unlock_old_leases)))
         self.search = QLineEdit()
         self.search.setPlaceholderText("Tìm ID, email, profile hoặc trạng thái...")
-        layout.addWidget(self.search)
+        self.filter_button = button("Bộ lọc", self.edit_filters)
+        columns = QPushButton("Cột hiển thị")
+        self.columns_menu = QMenu(columns)
+        columns.setMenu(self.columns_menu)
+        layout.addLayout(self.row(self.search, self.filter_button, button("Bỏ lọc", self.clear_filters), columns))
         self.model = AccountModel(self)
         self.search.textChanged.connect(self.model.apply_filter)
         self.table = QTableView()
@@ -357,7 +413,7 @@ class MainWindow(QMainWindow):
         self.table.setIconSize(QSize(32, 32))
         self.table.verticalHeader().setDefaultSectionSize(44)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-        for i, width in enumerate([50, 65, 150, 120, 210, 130, 150, 90, 90, 95, 145, 320, 190, 165, 105]):
+        for i, width in enumerate([50, 65, 150, 120, 210, 130, 150, 90, 90, 95, 145, 320, 190, 165, 105, 140]):
             self.table.setColumnWidth(i, width)
         self.table.doubleClicked.connect(lambda _: self.account_details())
         self.table.setItemDelegateForColumn(14, ProfileButtonDelegate(self))
@@ -365,7 +421,30 @@ class MainWindow(QMainWindow):
         self.table.customContextMenuRequested.connect(self.account_menu)
         # The per-row open/close action stays visible even when wide data columns scroll.
         self.table.horizontalHeader().moveSection(14, 2)
+        self.table.horizontalHeader().moveSection(15, 4)
+        for col in [*range(1, 14), 15]:
+            action = self.columns_menu.addAction(self.model.HEADERS[col])
+            action.setCheckable(True)
+            action.setChecked(col not in self.settings["hidden_columns"])
+            self.table.setColumnHidden(col, not action.isChecked())
+            action.toggled.connect(lambda visible, c=col: self.toggle_column(c, visible))
         layout.addWidget(self.table, 1)
+        self.page_size = QComboBox()
+        for size in (10, 20, 30, 50, 100, 200, 500, 0):
+            self.page_size.addItem(str(size) if size else "Tất cả", size)
+        self.page_size.setCurrentIndex(self.page_size.findData(self.settings["page_size"]))
+        self.model.page_size = self.page_size.currentData() or 0
+        self.page_size.currentIndexChanged.connect(self.change_page_size)
+        self.prev_page = button("Trước", lambda: self.change_page(-1))
+        self.next_page = button("Sau", lambda: self.change_page(1))
+        self.page_label = QLabel()
+        self.model.modelReset.connect(self.update_page)
+        layout.addLayout(self.row(QLabel("Số dòng/trang"), self.page_size, self.prev_page,
+                                  self.page_label, self.next_page, button("Chọn trang này", self.select_page)))
+        self.count_day = time.strftime("%Y-%m-%d")
+        self.day_timer = QTimer(self)
+        self.day_timer.timeout.connect(self.check_day)
+        self.day_timer.start(30000)
         self.run_button = button("Chạy đã chọn", lambda: self.start("assigned"), "primary")
         self.pause_button = button("Tạm dừng", self.pause)
         self.stop_button = button("Dừng", self.stop, "danger")
@@ -377,9 +456,77 @@ class MainWindow(QMainWindow):
         self.table.selectionModel().selectionChanged.connect(self.update_selection_count)
         self.update_selection_count()
         layout.addLayout(self.row(self.run_button, self.pause_button, self.stop_button,
-            button("Xếp lại cửa sổ", lambda: self.arrange_profiles(True)),
-            button("Thư mục riêng", self.account_folder)))
-        layout.addWidget(label("Chuột phải vào dòng để đổi proxy, xóa profile, chọn quy trình, mở profile, lấy thông tin hoặc đăng nhập.", "subtitle"))
+            button("Xếp lại cửa sổ", lambda: self.arrange_profiles(True))))
+        layout.addWidget(label("Chọn tất cả áp dụng cho mọi trang đã lọc. Chuột phải → Chạy ngay để chạy cùng một tác vụ cho nhóm đã chọn.", "subtitle"))
+
+    def check_day(self):
+        if not self.closing and self.count_day != time.strftime("%Y-%m-%d"):
+            self.refresh()
+
+    def toggle_column(self, col, visible):
+        self.table.setColumnHidden(col, not visible)
+        hidden = [c for c in range(self.model.columnCount()) if self.table.isColumnHidden(c)]
+        self.settings["hidden_columns"] = hidden
+        self.store.save_settings({"hidden_columns": hidden})
+
+    def change_page_size(self):
+        size = self.page_size.currentData()
+        self.model.page_size = self.settings["page_size"] = size
+        self.store.save_settings({"page_size": size})
+        self.model.page = 0
+        self.change_page(0)
+
+    def change_page(self, step):
+        self.model.page += step
+        self.model.apply_filter()
+        self.table.scrollToTop()
+
+    def update_page(self):
+        m = self.model
+        self.page_label.setText(f"Trang {m.page + 1}/{m.pages} · {len(m.filtered)} tài khoản")
+        self.prev_page.setEnabled(m.page > 0)
+        self.next_page.setEnabled(m.page + 1 < m.pages)
+        self.filter_button.setText(f"Bộ lọc ({len(m.filters)})" if m.filters else "Bộ lọc")
+
+    def clear_filters(self):
+        self.model.filters = {}
+        self.search.clear()
+        self.model.apply_filter("")
+
+    def edit_filters(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Lọc tài khoản")
+        form = QFormLayout(dialog)
+        ranges, checks = {}, {}
+        for field, title in (("followers", "Follower"), ("likes", "Tim")):
+            pair = []
+            for suffix, hint in (("_min", "Từ"), ("_max", "Đến")):
+                key = field + suffix
+                box = QLineEdit(str(self.model.filters.get(key, "")))
+                box.setPlaceholderText(hint)
+                ranges[key] = box
+                pair.append(box)
+            form.addRow(title, self.row(*pair))
+        for key, title in (("no_proxy", "Chưa có proxy"), ("no_login", "Chưa đăng nhập (chưa có TikTok ID)"),
+                           ("no_video", "Chưa từng đăng video qua app"), ("no_today", "Chưa đăng video hôm nay")):
+            checks[key] = QCheckBox(title)
+            checks[key].setChecked(self.model.filters.get(key, False))
+            form.addRow(checks[key])
+        actions = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        actions.button(QDialogButtonBox.Ok).setText("Áp dụng")
+        actions.button(QDialogButtonBox.Cancel).setText("Hủy")
+        actions.accepted.connect(dialog.accept)
+        actions.rejected.connect(dialog.reject)
+        form.addRow(actions)
+        while dialog.exec() == QDialog.Accepted:
+            values = {k: counter_value(b.text()) for k, b in ranges.items() if b.text().strip()}
+            if None in values.values() or any(values.get(k+"_min", 0) > values.get(k+"_max", float("inf"))
+                                             for k in ("followers", "likes")):
+                QMessageBox.warning(dialog, "Bộ lọc", "Nhập khoảng số hợp lệ, ví dụ 1000 đến 5K.")
+                continue
+            self.model.filters = dict(values, **{k: True for k, b in checks.items() if b.isChecked()})
+            self.model.apply_filter(self.search.text())
+            break
 
     def form_group(self, title):
         group = QGroupBox(title)
@@ -390,7 +537,8 @@ class MainWindow(QMainWindow):
 
     def update_selection_count(self, *args):
         if hasattr(self, "run_button"):
-            self.run_button.setText(f"Chạy {len(self.selected(required=False))} tài khoản đã chọn")
+            count = len(self.model.checked) or len(self.table.selectionModel().selectedRows())
+            self.run_button.setText(f"Chạy {count} tài khoản đã chọn")
 
     def input(self, key, kind="line", options=None, minimum=0, maximum=100):
         value = self.settings[key]
@@ -606,6 +754,10 @@ class MainWindow(QMainWindow):
 
     def refresh(self):
         rows = self.store.accounts()
+        self.count_day = time.strftime("%Y-%m-%d")
+        counts = self.store.publication_counts()
+        for row in rows:
+            row.update(counts.get(row["key"], {}))
         leases = self.store.leases()
         self.model.open_profiles = {s["profile_id"] for s in self.store.sessions()}
         with self.store.guard:
@@ -630,8 +782,12 @@ class MainWindow(QMainWindow):
         return rows
 
     def select_all(self, enabled):
-        keys = {r["key"] for r in self.model.rows}
-        self.model.checked.update(keys) if enabled else self.model.checked.difference_update(keys)
+        self.table.clearSelection()
+        self.model.checked = {r["key"] for r in self.model.filtered} if enabled else set()
+        self.model.layoutChanged.emit()
+
+    def select_page(self):
+        self.model.checked.update(r["key"] for r in self.model.rows)
         self.model.layoutChanged.emit()
 
     def error(self, message):
@@ -1003,18 +1159,6 @@ class MainWindow(QMainWindow):
             self.engine.control.stopped.set()
             self.statusBar().showMessage("Đang dừng tại điểm an toàn...")
 
-    def account_folder(self):
-        try:
-            accounts = self.selected()
-            self.ensure_idle(accounts)
-            path = QFileDialog.getExistingDirectory(self, "Thư mục riêng cho tài khoản đã chọn")
-            if path:
-                for a in accounts:
-                    self.store.update(a["key"], media_dir=path)
-                self.statusBar().showMessage("Đã lưu thư mục riêng cho tài khoản đã chọn.")
-        except AppError as exc:
-            self.error(str(exc))
-
     def preview_caption(self):
         try:
             from .media import build_caption
@@ -1036,7 +1180,7 @@ class MainWindow(QMainWindow):
                 "ID nhập: " + a["account_id"], "Email đăng nhập: " + a["email"],
                 "Profile: " + (a["profile_name"] or "Chưa gắn"), "Proxy: " + (spec.display_name if spec.raw else "Chưa gán"),
                 "Link xoay: " + ("Đã lưu riêng trong app" if spec.rotate_url else "Chưa có"),
-                "Thư mục riêng: " + (a["media_dir"] or "Dùng thư mục chung"),
+                "Đăng nhập: " + ("Đã đăng nhập" if has_tiktok_id(a) else "Chưa có TikTok ID"),
                 "Trạng thái: " + a["status"]]))
         except AppError as exc:
             self.error(str(exc))
@@ -1088,7 +1232,7 @@ class MainWindow(QMainWindow):
         self.history_ids = ids
         self.history_label.setText("500 lỗi gần nhất" if len(ids) == 500 else
                                    f"Lịch sử lỗi ({len(ids)})" if ids else "Chưa ghi nhận lỗi")
-        modes = {"upload": "Đăng bài", "login": "Đăng nhập", "interact": "Tương tác",
+        modes = {"upload": "Đăng bài", "login": "Đăng nhập", "interact": "Tương tác", "rotate": "Xoay proxy",
                  "full": "Toàn bộ", "info": "Lấy thông tin", "app": "Ứng dụng",
                  "cleanup": "Dọn video", "delete": "Xóa profile", "close": "Đóng Chrome",
                  "manual": "Thủ công"}
@@ -1143,6 +1287,7 @@ class MainWindow(QMainWindow):
             dialog.exec()
             if dialog.clickedButton() in (posted, not_posted):
                 self.store.resolve_media(jobs[captions.index(selected)], dialog.clickedButton() == posted)
+                self.refresh()
                 self.refresh_history()
         except AppError as exc:
             self.error(str(exc))
@@ -1198,17 +1343,18 @@ class MainWindow(QMainWindow):
         menu.addAction("Khôi phục liên kết profile", lambda: self.recover_profiles(self.menu_accounts(keys)))
         menu.addAction("Tạo profile còn thiếu", lambda: self.create_missing_profiles(self.menu_accounts(keys)))
         menu.addAction("Xóa profile khỏi GPM và app", lambda: self.delete_profile(self.menu_accounts(keys)))
-        workflows = menu.addMenu("Chọn quy trình chạy")
+        task_keys = set(self.model.checked) or keys
+        workflows = menu.addMenu(f"Chạy ngay ({len(task_keys)} tài khoản)")
+        targets = self.menu_accounts(task_keys)
         for mode, title in WORKFLOWS.items():
             action = workflows.addAction(title)
             action.setCheckable(True)
-            action.setChecked(all(a.get("workflow", "full") == mode for a in self.menu_accounts(keys)))
-            action.triggered.connect(lambda checked=False, m=mode: self.set_workflow(keys, m))
-        menu.addAction("Chạy quy trình đã chọn", lambda: self.start("assigned", self.menu_accounts(keys)))
+            action.setChecked(all(a.get("workflow", "full") == mode for a in targets))
+            action.triggered.connect(lambda checked=False, m=mode: self.set_workflow(task_keys, m))
         menu.addSeparator()
         menu.addAction("Mở profile", lambda: self.open_accounts(self.menu_accounts(keys)))
-        menu.addAction("Lấy thông tin", lambda: self.start("info", self.menu_accounts(keys)))
-        menu.addAction("Đăng nhập tự động", lambda: self.start("login", self.menu_accounts(keys)))
+        menu.addAction("Lấy thông tin", lambda: self.start("info", self.menu_accounts(task_keys)))
+        menu.addAction("Đăng nhập tự động", lambda: self.start("login", self.menu_accounts(task_keys)))
         menu.exec(self.table.viewport().mapToGlobal(position))
 
     def create_missing_profiles(self, accounts):
@@ -1260,10 +1406,15 @@ class MainWindow(QMainWindow):
     def set_workflow(self, keys, mode):
         try:
             accounts = self.menu_accounts(keys)
-            self.ensure_idle(accounts)
+            if self.busy or self.update_pending or self.deletion_busy or (self.engine and self.engine.running):
+                raise AppError("Đợi lượt hiện tại kết thúc trước khi chạy tác vụ mới.")
+            if not accounts:
+                return
+            self.store.set_workflows(keys, mode)
             for account in accounts:
-                self.store.update(account["key"], workflow=mode)
+                account["workflow"] = mode
             self.refresh()
+            self.start(mode, accounts)
         except AppError as exc:
             self.error(str(exc))
 

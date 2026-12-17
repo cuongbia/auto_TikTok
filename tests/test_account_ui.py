@@ -313,9 +313,86 @@ class AccountUITests(unittest.TestCase):
         QTest.mouseClick(self.window.table.viewport(), Qt.LeftButton, pos=self.window.table.visualRect(index).center())
         self.window.toggle_profile.assert_called_once_with(rows[1]["key"])
 
+    def test_batch_run_immediate_and_page_selection(self):
+        w = self.window
+        self.store.import_accounts([parse_account(f"id{i}|{i}@example.com|p") for i in range(3, 23)])
+        w.refresh()
+        w.page_size.setCurrentIndex(w.page_size.findData(10))
+        self.assertEqual(self.store.settings()["page_size"], 10)
+        self.assertEqual(w.model.rowCount(), 10)
+        w.select_page()
+        w.next_page.click()
+        self.assertEqual(w.model.page, 1)
+        w.select_page()
+        self.assertEqual(len(w.selected()), 20)
+        w.next_page.click()
+        self.assertEqual(w.model.rowCount(), 3)
+        w.select_all(True)
+        self.assertEqual(len(w.selected()), 23)
+        self.store.update(w.model.rows[0]["key"], workflow="interact")
+        w.start = MagicMock()
+        menu = self.menu(0)
+        tasks = next(a.menu() for a in menu.actions() if a.text().startswith("Chạy ngay"))
+        next(a for a in tasks.actions() if a.text() == "Đăng bài").trigger()
+        w.start.assert_called_once()
+        mode, accounts = w.start.call_args.args
+        self.assertEqual((mode, len(accounts)), ("upload", 23))
+        self.assertEqual({a["workflow"] for a in accounts}, {"upload"})
+        self.assertEqual({a["workflow"] for a in self.store.accounts()}, {"upload"})
+        w.select_all(False)
+        self.assertEqual(w.selected(False), [])
+
+    def test_batch_visibility_and_filters(self):
+        w = self.window
+        a, b, c = self.store.accounts()
+        self.store.update(a["key"], info={"username": "known", "followers": "1.2K", "likes": "8,000"})
+        self.store.update(b["key"], info={"followers": 500, "likes": 220}, proxy="gateway.example:80")
+        w.refresh()
+        self.assertEqual(w.model.index(0, 11).data(), "Đã đăng nhập")
+        self.assertEqual(len(w.columns_menu.actions()), 14)
+        w.columns_menu.actions()[0].trigger()
+        self.assertTrue(w.table.isColumnHidden(1))
+        self.assertEqual(self.store.settings()["hidden_columns"], [1])
+        self.assertNotIn("Thư mục riêng", [b.text() for b in w.findChildren(QPushButton)])
+        w.model.filters = {"followers_min": 1000, "likes_max": 8000}
+        w.model.apply_filter()
+        self.assertEqual([r["key"] for r in w.model.rows], [a["key"]])
+        w.model.filters = {"no_proxy": True, "no_login": True}
+        w.model.apply_filter()
+        self.assertEqual([r["key"] for r in w.model.rows], [c["key"]])
+        w.clear_filters()
+        self.assertEqual(w.model.rowCount(), 3)
+
+    def test_batch_daily_confirmations_and_filters(self):
+        w = self.window
+        a, b, c = self.store.accounts()
+        for key, job, path in [(a["key"], "one", "a.MP4"), (a["key"], "album", "b.jpg"),
+                               (a["key"], "album", "c.jpg"), (a["key"], "two", "d.mov"),
+                               (b["key"], "old", "old.mp4"), (c["key"], "unknown", "u.mp4")]:
+            self.store.claim_media(path, key, job, path, "", False)
+        for job in ("one", "album", "old"):
+            self.store.media_state(job, "confirmed")
+        for job in ("two", "unknown"):
+            self.store.media_state(job, "submitted")
+        self.store.resolve_media("two", True)
+        with self.store.db:
+            self.store.db.execute("UPDATE media_claims SET confirmed_at=datetime('now','-2 days') WHERE job_id='old'")
+        self.store.media_state("old", "confirmed")
+        w.refresh()
+        self.assertEqual([w.model.index(i, 15).data() for i in range(3)], ["2", "0", "0"])
+        self.assertEqual(w.model.rows[0]["posts_today"], 3)
+        w.model.filters = {"no_video": True}
+        w.model.apply_filter()
+        self.assertEqual([r["key"] for r in w.model.rows], [c["key"]])
+        w.model.filters = {"no_today": True}
+        w.model.apply_filter()
+        self.assertEqual([r["key"] for r in w.model.rows], [b["key"], c["key"]])
+
     def test_context_workflow_is_saved_for_only_target_rows(self):
         rows = self.store.accounts()
+        self.window.start = MagicMock()
         self.window.set_workflow({rows[1]["key"]}, "upload")
+        self.window.start.assert_called_once()
         self.assertEqual([a["workflow"] for a in self.store.accounts()], ["full", "upload", "full"])
 
     def test_uncertain_creation_has_recovery_label(self):

@@ -366,6 +366,11 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(http.calls[0][1], "https://rotate.example/token")
         self.assertNotIn("secret", json.dumps(http.calls))
 
+    def test_rotation_string_zero_is_not_an_error(self):
+        for value in ("0", "false", 0, None):
+            rotate_proxy(parse_proxy("x:80|https://rotate.example"),
+                         Session([Response({"success": True, "error": value})]))
+
     def test_rotation_failure_and_missing_link(self):
         for data in ({"success": False}, {"status": "error"}, {"error": "failed"}):
             with self.subTest(data=data), self.assertRaises(AppError):
@@ -479,11 +484,19 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.store.leases(), [])
         self.assertIsNone(self.store.session("profile1"))
 
-    def test_rotation_failure_does_not_open_browser(self):
+    def test_rotation_failure_warns_but_uses_verified_proxy(self):
         with patch("autotik.engine.rotate_proxy", side_effect=AppError("Rotation failed")):
             self.engine._worker(self.account, self.job, "full", 0)
+        self.gpm.start.assert_called_once()
+        self.gpm.close.assert_called_once()
+        self.assertIn("upload", self.order)
+        self.assertEqual(self.store.errors()[0]["mode"], "rotate")
+        self.assertEqual(self.store.leases(), [])
+
+    def test_unverified_proxy_still_blocks_launch(self):
+        self.gpm.verify_proxy.side_effect = AppError("Wrong proxy")
+        self.engine._worker(self.account, self.job, "full", 0)
         self.gpm.start.assert_not_called()
-        self.gpm.close.assert_not_called()
         self.assertEqual(self.store.leases(), [])
 
     def test_manual_profile_keeps_proxy_locked(self):

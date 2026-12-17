@@ -55,6 +55,11 @@ class Store:
                 token TEXT NOT NULL, endpoint TEXT NOT NULL, before_ids TEXT NOT NULL,
                 state TEXT NOT NULL, profile_id TEXT DEFAULT '');
         """)
+        if "confirmed_at" not in {r[1] for r in self.db.execute("PRAGMA table_info(media_claims)")}:
+            self.db.execute("ALTER TABLE media_claims ADD COLUMN confirmed_at TEXT")
+        self.db.execute("""UPDATE media_claims SET confirmed_at=created
+            WHERE confirmed_at IS NULL AND state IN ('confirmed','confirmed_manual')""")
+        self.db.execute("CREATE INDEX IF NOT EXISTS confirmed_media ON media_claims(account_key,job_id) WHERE confirmed_at IS NOT NULL")
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(jobs)')}
         for name, declaration in (("run_id", "TEXT DEFAULT ''"), ("checkpoint", "TEXT DEFAULT ''")):
             if name not in columns:
@@ -200,6 +205,10 @@ class Store:
                                 (*fields.values(), key))
             except sqlite3.IntegrityError:
                 raise AppError("Profile này đã gắn với tài khoản khác.") from None
+
+    def set_workflows(self, keys, mode):
+        with self.guard, self.db:
+            self.db.executemany("UPDATE accounts SET workflow=? WHERE key=?", [(mode, key) for key in keys])
 
     def add_proxies(self, proxies):
         with self.guard, self.db:
@@ -555,7 +564,22 @@ class Store:
 
     def media_state(self, job_id, state):
         with self.guard, self.db:
-            self.db.execute("UPDATE media_claims SET state=? WHERE job_id=?", (state, job_id))
+            self.db.execute("""UPDATE media_claims SET state=?, confirmed_at=CASE
+                WHEN ? IN ('confirmed','confirmed_manual') THEN COALESCE(confirmed_at,CURRENT_TIMESTAMP)
+                ELSE confirmed_at END WHERE job_id=?""", (state, state, job_id))
+
+    def publication_counts(self):
+        from .media import VIDEO_EXTS
+        suffixes = " OR ".join("lower(path) LIKE ?" for _ in VIDEO_EXTS)
+        with self.guard:
+            rows = self.db.execute(f"""WITH posts AS (
+                SELECT account_key,job_id,MAX({suffixes}) AS video,
+                       date(MIN(confirmed_at),'localtime')=date('now','localtime') AS today
+                FROM media_claims WHERE confirmed_at IS NOT NULL AND state IN ('confirmed','confirmed_manual')
+                GROUP BY account_key,job_id)
+                SELECT account_key,SUM(video) videos,SUM(today*video) videos_today,SUM(today) posts_today
+                FROM posts GROUP BY account_key""", tuple("%" + ext for ext in VIDEO_EXTS))
+            return {r["account_key"]: dict(r) for r in rows}
 
     def release_unsubmitted(self, job_id):
         with self.guard, self.db:
@@ -568,7 +592,8 @@ class Store:
     def resolve_media(self, job_id, published):
         with self.guard, self.db:
             if published:
-                self.db.execute("UPDATE media_claims SET state='confirmed_manual' WHERE job_id=? AND state='submitted'", (job_id,))
+                self.db.execute("""UPDATE media_claims SET state='confirmed_manual',
+                    confirmed_at=COALESCE(confirmed_at,CURRENT_TIMESTAMP) WHERE job_id=? AND state='submitted'""", (job_id,))
             else:
                 self.db.execute("DELETE FROM media_claims WHERE job_id=? AND state='submitted'", (job_id,))
 

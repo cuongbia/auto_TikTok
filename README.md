@@ -56,7 +56,9 @@ Chuột phải trên một dòng hoặc nhóm được chọn để:
 
 - Thêm/đổi proxy.
 - Xóa tài khoản và profile sau một xác nhận Có/Không. Dòng biến mất ngay, kể cả “Cần khôi phục”. App tự dọn profile tương ứng trên GPM; khi GPM chưa sẵn sàng, yêu cầu được lưu và tự tiếp tục ở nền sau khi kết nối lại hoặc mở app lại. Không yêu cầu khôi phục liên kết trước khi xóa.
-- Chọn quy trình: toàn bộ, tương tác hoặc đăng bài; chạy quy trình đã chọn.
+- Chuột phải → **Chạy ngay** → chọn tác vụ. App lưu và chạy cùng tác vụ cho tất cả tài khoản đã tích. Nếu không có ô nào được tích, app dùng nhóm dòng đang chọn khi bấm chuột phải trong nhóm.
+- **Chọn tất cả** chọn mọi trang của kết quả lọc. **Chọn trang này** thêm trang hiện tại. **Bỏ chọn** bỏ toàn bộ dấu tích, kể cả dòng ẩn. App lưu số dòng mỗi trang và các cột hiển thị.
+- Bộ lọc đăng nhập dựa trên TikTok ID đã lấy được. Phiên thực tế có thể hết hạn. Bộ lọc video và cột **Video hôm nay** dùng các lượt đăng đã xác nhận trong app theo ngày trên máy. Dữ liệu cũ dùng thời gian giữ chỗ vì chưa lưu giờ xác nhận.
 - Mở profile, lấy thông tin hoặc đăng nhập tự động.
 
 ### Sửa các dòng bị kẹt từ bản cũ
@@ -75,8 +77,9 @@ Proxy nhập `IP:Port:tk:mk|https://nha-cung-cap/link-xoay`. GPM chỉ nhận `I
 ## Quy trình và nội dung
 
 - Cấu hình xem 5–10 video, thời gian xem, tỷ lệ tim và bình luận tại **Quy trình**. Bình luận để trống thì không gửi bình luận.
-- Cài thư mục ảnh/video, caption, hashtag tại **Nội dung đăng**. **Thư mục riêng** ghi đè thư mục chung cho tài khoản được chọn.
-- **Chạy đã chọn** dùng quy trình đã lưu của từng tài khoản. Cùng proxy `host:port` hoặc cùng link xoay chạy lần lượt; app tìm profile rảnh để lấp số luồng.
+- Cài thư mục ảnh/video chung, caption và hashtag tại **Nội dung đăng**. Từ 0.4.10, app không dùng thư mục riêng cũ khi chọn file mới.
+- Nút chạy bên dưới bảng dùng quy trình đã lưu của từng tài khoản. Các tài khoản trùng cả proxy và thông tin xác thực hoặc dùng chung link xoay sẽ chạy lần lượt.
+- Khi API xoay lỗi hoặc không phản hồi, app ghi cảnh báo và tiếp tục với proxy đã xác minh trên GPM. IP có thể giữ nguyên.
 - Trước tương tác/đăng bài: khóa profile và proxy, kiểm tra proxy GPM, xoay rồi chờ ngẫu nhiên 5–10 giây trước khi mở trình duyệt.
 - Chọn ngẫu nhiên nội dung trong thư mục trực tiếp. Băm SHA-256 tránh đăng lại nội dung trên cùng tài khoản. Caption hỗ trợ `{id}`, `{username}`, `{filename}`; hashtag nối cuối và bỏ trùng.
 - Lưu trạng thái trước khi bấm Đăng. Kết quả chưa rõ thì không tự đăng lại; kiểm tra thực tế rồi xử lý tại **Lịch sử**.
