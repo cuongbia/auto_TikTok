@@ -155,9 +155,16 @@ class Store:
     def settings(self):
         with self.guard:
             result = dict(DEFAULT_SETTINGS)
+            stored_keys = set()
             for row in self.db.execute("SELECT * FROM settings"):
+                stored_keys.add(row["key"])
                 value = json.loads(row["value"])
                 result[row["key"]] = self.vault.unseal(value) if row["key"] in ("mail_api_key", "github_token") else value
+            if "photo_count" in stored_keys:
+                if "photo_min" not in stored_keys:
+                    result["photo_min"] = result["photo_count"]
+                if "photo_max" not in stored_keys:
+                    result["photo_max"] = result["photo_count"]
             if not result["github_repo"]:
                 from .release_config import DEFAULT_GITHUB_REPO
                 result["github_repo"] = DEFAULT_GITHUB_REPO

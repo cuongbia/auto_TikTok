@@ -58,7 +58,7 @@ class LoadingSpinner(QWidget):
         painter.setPen(QPen(self.palette().color(QPalette.Highlight), 3))
         painter.drawArc(self.rect().adjusted(3, 3, -3, -3), -self.angle * 16, 260 * 16)
 
-WORKFLOWS = {"full": "Toàn bộ quy trình", "interact": "Xem và tương tác", "upload": "Đăng bài"}
+WORKFLOWS = {"full": "Toàn bộ quy trình", "interact": "Xem và tương tác", "upload": "Đăng bài", "upload_photo": "Đăng ảnh"}
 
 
 class ProfileButtonDelegate(QStyledItemDelegate):
@@ -654,6 +654,7 @@ class MainWindow(QMainWindow):
         self.run_mode.setAccessibleName("Quy trình chạy")
         self.run_mode.addItem("Chọn quy trình chạy", None)
         self.run_mode.addItem("Đăng Video", "upload")
+        self.run_mode.addItem("Đăng Ảnh", "upload_photo")
         self.run_mode.addItem("Xem Và Tương Tác", "interact")
         self.run_mode.addItem("Đăng Nhập Tự Động", "login")
         self.run_button = button("Chạy đã chọn", self.start_selected, "primary")
@@ -1029,15 +1030,34 @@ class MainWindow(QMainWindow):
     def content_page(self, layout):
         layout.addWidget(label("Mỗi tài khoản chọn ngẫu nhiên một video hoặc một bộ ảnh trong thư mục. Lịch sử theo nội dung file giúp tránh đăng lại.", "subtitle"))
         group, form = self.form_group("Nội dung và caption")
-        form.addRow("Thư mục nội dung chung", self.browse_field("media_dir"))
-        form.addRow("Loại bài", self.input("media_kind", "combo", [("Video", "video"), ("Ảnh / bộ ảnh", "photo")]))
-        form.addRow("Số ảnh mỗi bài", self.input("photo_count", "spin", minimum=1, maximum=35))
+        form.addRow("Thư mục video / nội dung chung", self.browse_field("media_dir"))
+        form.addRow("Thư mục ảnh riêng (để trống dùng thư mục chung)", self.browse_field("photo_dir"))
+        form.addRow("Loại bài mặc định (khi chạy Toàn bộ)", self.input("media_kind", "combo", [("Video", "video"), ("Ảnh / bộ ảnh", "photo")]))
+        form.addRow("Số ảnh tối thiểu mỗi bài", self.input("photo_min", "spin", minimum=1, maximum=35))
+        form.addRow("Số ảnh tối đa mỗi bài", self.input("photo_max", "spin", minimum=1, maximum=35))
         form.addRow("Dùng cùng file giữa các tài khoản", self.input("allow_shared_media", "check"))
         form.addRow("Xóa video gốc sau khi xác nhận đăng và chờ 60s", self.input("delete_video_after_post", "check"))
-        form.addRow("Nguồn caption", self.input("caption_mode", "combo", [("Nhập thủ công", "manual"), ("Ngẫu nhiên từ mẫu", "templates")]))
-        form.addRow("Caption thủ công", self.input("caption", "text"))
-        form.addRow("Caption mẫu (mỗi dòng một mẫu)", self.input("captions", "text"))
-        form.addRow("Hashtag", self.input("hashtags"))
+        form.addRow("Xóa ảnh gốc sau khi xác nhận đăng và chờ 60s", self.input("delete_photo_after_post", "check"))
+        caption_toggle = self.input("caption_enabled", "check")
+        caption_mode = self.input("caption_mode", "combo", [("Nhập thủ công", "manual"), ("Ngẫu nhiên từ mẫu", "templates")])
+        caption_manual = self.input("caption", "text")
+        caption_templates = self.input("captions", "text")
+        hashtag_toggle = self.input("hashtags_enabled", "check")
+        hashtag_input = self.input("hashtags")
+        form.addRow("Bật caption", caption_toggle)
+        form.addRow("Nguồn caption", caption_mode)
+        form.addRow("Caption thủ công", caption_manual)
+        form.addRow("Caption mẫu (mỗi dòng một mẫu)", caption_templates)
+        form.addRow("Bật hashtag", hashtag_toggle)
+        form.addRow("Hashtag", hashtag_input)
+        def sync_caption_fields():
+            on = caption_toggle.isChecked()
+            for widget in (caption_mode, caption_manual, caption_templates):
+                widget.setEnabled(on)
+            hashtag_input.setEnabled(hashtag_toggle.isChecked())
+        caption_toggle.toggled.connect(sync_caption_fields)
+        hashtag_toggle.toggled.connect(sync_caption_fields)
+        sync_caption_fields()
         layout.addWidget(group)
         layout.addWidget(label("Biến trong mẫu: {id}, {username}, {filename}. Caption thủ công được giữ nguyên, chỉ nối thêm hashtag anh nhập.", "subtitle"))
         layout.addWidget(self.save_bar(button("Xem trước caption", self.preview_caption)))
@@ -1154,8 +1174,10 @@ class MainWindow(QMainWindow):
             else:
                 value = widget.text().strip() if key != "caption" else widget.text()
             result[key] = value
-        if result["watch_min"] > result["watch_max"] or result["watch_seconds_min"] > result["watch_seconds_max"]:
+        if (result["watch_min"] > result["watch_max"] or result["watch_seconds_min"] > result["watch_seconds_max"]
+                or result["photo_min"] > result["photo_max"]):
             raise AppError("Giá trị tối thiểu không được lớn hơn tối đa.")
+        result["photo_count"] = result["photo_min"]
         GPM(result)  # Validate URL before saving.
         if result["github_repo"]:
             result["github_repo"] = repository(result["github_repo"])
@@ -1553,16 +1575,16 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Chọn quy trình", "Vui lòng chọn quy trình chạy trước.")
             self.run_mode.setFocus()
             return
-        self.start(mode, video_only=mode == "upload")
+        self.start(mode, video_only=mode == "upload", photo_only=mode == "upload_photo")
 
-    def start(self, mode, accounts=None, *, video_only=False):
+    def start(self, mode, accounts=None, *, video_only=False, photo_only=False):
         try:
             if self.busy or self.update_pending or (self.engine and self.engine.running):
                 raise AppError("Đang có tác vụ, đợi hoàn tất trước khi chạy lượt mới.")
             accounts = accounts if accounts is not None else self.selected()
             if not self.save_settings(quiet=True):
                 return
-            if mode in ("full", "interact", "upload", "assigned"):
+            if mode in ("full", "interact", "upload", "upload_photo", "assigned"):
                 for a in accounts:
                     spec = parse_proxy(a["proxy"], allow_empty=True)
                     if not spec.raw or not spec.rotate_url:
@@ -1570,6 +1592,8 @@ class MainWindow(QMainWindow):
             settings = dict(self.settings)
             if video_only:
                 settings["media_kind"] = "video"
+            elif photo_only:
+                settings["media_kind"] = "photo"
             def ready():
                 return GPM(settings).ready()
             def launch(_):
@@ -1692,7 +1716,7 @@ class MainWindow(QMainWindow):
         self.history_ids = ids
         self.history_label.setText("500 lỗi gần nhất" if len(ids) == 500 else
                                    f"Lịch sử lỗi ({len(ids)})" if ids else "Chưa ghi nhận lỗi")
-        modes = {"upload": "Đăng bài", "login": "Đăng nhập", "interact": "Tương tác", "rotate": "Xoay proxy",
+        modes = {"upload": "Đăng bài", "upload_photo": "Đăng ảnh", "login": "Đăng nhập", "interact": "Tương tác", "rotate": "Xoay proxy",
                  "full": "Toàn bộ", "info": "Lấy thông tin", "app": "Ứng dụng",
                  "cleanup": "Dọn video", "delete": "Xóa profile", "close": "Đóng Chrome",
                  "manual": "Thủ công"}

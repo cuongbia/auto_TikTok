@@ -529,6 +529,18 @@ class BrowserTests(unittest.TestCase):
             tiktok.upload(self.page, files, "Photos #example", "photo", self.control, lambda text: None, lambda: None)
             self.assertEqual(self.page.locator("input[type=file]").evaluate("e=>e.files.length"), 2)
 
+    def test_photo_upload_switches_from_video_tab_when_needed(self):
+        self.upload_html = """<input type='file' accept='video/mp4'>
+        <button onclick="document.body.innerHTML=`<input type='file' accept='image/*' multiple>
+        <div contenteditable='true' role='textbox'></div>
+        <button onclick=&quot;document.body.insertAdjacentHTML('beforeend','<p>Bài đăng của bạn đã được đăng</p>')&quot;>Đăng</button>`">Tải ảnh lên</button>"""
+        with tempfile.TemporaryDirectory() as directory:
+            files = [Path(directory) / name for name in ("1.jpg", "2.webp", "3.png")]
+            for file in files:
+                file.write_bytes(b"local fixture")
+            tiktok.upload(self.page, files, "Bo anh #vn", "photo", self.control, lambda text: None, lambda: None)
+            self.assertEqual(self.page.locator("input[type=file]").evaluate("e=>e.files.length"), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

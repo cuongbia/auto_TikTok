@@ -8,6 +8,7 @@ from .models import Cancelled, NeedsManual
 from .browser import close_upload_tab
 
 STUDIO_UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload?from=webapp&lang=vi-VN&tab=video"
+STUDIO_PHOTO_UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload?from=webapp&lang=vi-VN"
 CONTENT_URL = "https://www.tiktok.com/tiktokstudio/content"
 POST_SETTLE_SECONDS = 60
 
@@ -98,30 +99,37 @@ def dismiss_popups(page, control):
 
 def file_target(page, kind):
     for frame in scopes(page):
-        for target in frame.locator("input[type='file']").all():
-            accept = (target.get_attribute("accept") or "").lower()
-            if kind == "photo" and not any(t in accept for t in ("image", ".jpg", ".jpeg", ".png")):
-                continue
-            if kind == "video" and "image" in accept and "video" not in accept:
-                continue
-            return frame, target
+        try:
+            for target in frame.locator("input[type='file']").all():
+                accept = (target.get_attribute("accept") or "").lower()
+                if kind == "photo" and not any(t in accept for t in ("image", ".jpg", ".jpeg", ".png", ".webp")):
+                    continue
+                if kind == "video" and "image" in accept and "video" not in accept:
+                    continue
+                return frame, target
+        except BrowserError:
+            continue
     return None
 
 
-def cdp_file(page, files):
+def cdp_file(page, files, kind="video"):
     session = page.context.new_cdp_session(page)
     try:
         root = session.send("DOM.getDocument")["root"]["nodeId"]
-        node = session.send("DOM.querySelector", {"nodeId": root, "selector": "input[type='file']"}).get("nodeId")
-        if not node:
-            return False
-        attributes = session.send("DOM.getAttributes", {"nodeId": node}).get("attributes", [])
-        attrs = dict(zip(attributes[::2], attributes[1::2]))
-        accept = attrs.get("accept", "").lower()
-        if "image" in accept and "video" not in accept:
-            return False
-        session.send("DOM.setFileInputFiles", {"nodeId": node, "files": [str(p.resolve()) for p in files]})
-        return True
+        nodes = session.send("DOM.querySelectorAll", {"nodeId": root, "selector": "input[type='file']"}).get("nodeIds") or []
+        for node in nodes:
+            attributes = session.send("DOM.getAttributes", {"nodeId": node}).get("attributes", [])
+            attrs = dict(zip(attributes[::2], attributes[1::2]))
+            accept = attrs.get("accept", "").lower()
+            if kind == "photo" and not any(t in accept for t in ("image", ".jpg", ".jpeg", ".png", ".webp")):
+                continue
+            if kind == "video" and "image" in accept and "video" not in accept:
+                continue
+            if len(files) > 1 and "multiple" not in attrs:
+                continue
+            session.send("DOM.setFileInputFiles", {"nodeId": node, "files": [str(p.resolve()) for p in files]})
+            return True
+        return False
     finally:
         try:
             session.detach()
@@ -153,7 +161,7 @@ def write_caption(editor, caption, control):
         editor.evaluate("""(el,text) => {
             el.focus(); const range=document.createRange(); range.selectNodeContents(el);
             const selection=window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
-            document.execCommand('delete'); document.execCommand('insertText',false,text);
+            document.execCommand('delete'); if (text) document.execCommand('insertText',false,text);
             el.dispatchEvent(new Event('input',{bubbles:true}));
         }""", caption)
         if editor.inner_text().strip() != caption.strip():
@@ -164,13 +172,19 @@ def write_caption(editor, caption, control):
 
 def post_button(page, preferred=None):
     for frame in scopes(page):
-        target = web.visible(frame, ["button[data-e2e='post_video_button']"])
+        target = web.visible(frame, ["button[data-e2e='post_video_button']", "button[data-e2e='post_photo_button']"])
         if target:
             return target if ready_button(target) else None
+    post_name = re.compile(r"^\s*(Đăng|Post)\s*$", re.I)
     for frame in ordered_scopes(page, preferred):
-        for target in reversed(frame.get_by_role("button", name=re.compile(r"^\s*(Đăng|Post)\s*$", re.I)).all()):
-            if ready_button(target):
-                return target
+        try:
+            candidates = frame.get_by_role("button", name=post_name).or_(
+                frame.locator("button, [role='button']").filter(has_text=post_name))
+            for target in reversed(candidates.all()):
+                if ready_button(target):
+                    return target
+        except BrowserError:
+            continue
     return None
 
 
@@ -245,19 +259,20 @@ def upload(page, files, caption, kind, control, report, on_submit):
 def _upload(page, files, caption, kind, control, report, on_submit):
     report("[75%] Mở TikTok Studio để kiểm tra phiên đăng nhập")
     try:
-        page.goto(STUDIO_UPLOAD_URL, wait_until="commit", timeout=60000)
+        page.goto(STUDIO_PHOTO_UPLOAD_URL if kind == "photo" else STUDIO_UPLOAD_URL, wait_until="commit", timeout=60000)
     except BrowserTimeout:
         raise NeedsManual("TikTok Studio không phản hồi sau 60 giây. Kiểm tra kết nối hoặc proxy.") from None
-    if kind == "photo":
-        page.wait_for_load_state("domcontentloaded", timeout=60000)
-        photos = web.visible(page, ["button:has-text('Upload photos')", "button:has-text('Tải ảnh lên')",
-                                    "[role='tab']:has-text('Photo')", "[role='tab']:has-text('Ảnh')"])
-        if photos:
-            photos.click()
     report("[78%] Chờ ô tải nội dung trên Studio (tối đa 60 giây)")
     login_since = None
+    switched_photo = False
+    photo_switch_selectors = [
+        "button:has-text('Upload photos')", "button:has-text('Tải ảnh lên')",
+        "[role='tab']:has-text('Photo')", "[role='tab']:has-text('Ảnh')",
+        "[role='button']:has-text('Upload photos')", "[role='button']:has-text('Tải ảnh lên')",
+        "button:has-text('Photos')", "button:has-text('Ảnh')",
+    ]
     def find_input():
-        nonlocal login_since
+        nonlocal login_since, switched_photo
         if login_required(page):
             if login_since is None:
                 login_since = time.monotonic()
@@ -268,37 +283,51 @@ def _upload(page, files, caption, kind, control, report, on_submit):
         if not studio_page(page):
             return None
         dismiss_popups(page, control)
-        return file_target(page, kind)
+        found = file_target(page, kind)
+        if found:
+            return found
+        if kind == "photo" and not switched_photo:
+            for frame in scopes(page):
+                photos = web.visible(frame, photo_switch_selectors)
+                if photos and photos.is_enabled():
+                    try:
+                        photos.click(timeout=2000)
+                        switched_photo = True
+                        break
+                    except BrowserError:
+                        continue
+            return file_target(page, kind)
+        return None
     target = web.wait_for(page, find_input, control, 60)
     check_login(page)
     if not studio_page(page):
         raise NeedsManual("Không mở được trang tải lên của TikTok Studio. Chưa gửi file.")
     if not target:
-        if kind == "photo":
-            raise NeedsManual("Giao diện này chưa có ô tải ảnh; không chuyển ảnh thành video.")
         try:
-            loaded = cdp_file(page, files)
+            loaded = cdp_file(page, files, kind=kind)
         except BrowserError:
             loaded = False
         if not loaded:
+            if kind == "photo":
+                raise NeedsManual("Giao diện này chưa có ô tải ảnh; không chuyển ảnh thành video.")
             raise NeedsManual("Studio chưa hiện ô tải video sau 60 giây. Kiểm tra kết nối và giao diện Studio.")
     else:
         frame, element = target
         if len(files) > 1 and element.get_attribute("multiple") is None:
             raise NeedsManual("Ô tải ảnh hiện tại không nhận bộ ảnh.")
         control.check()
-        report("[82%] Nạp file trực tiếp từ ổ đĩa")
+        report(f"[82%] Nạp {len(files)} ảnh trực tiếp từ ổ đĩa" if kind == "photo" else "[82%] Nạp file trực tiếp từ ổ đĩa")
         loaded = False
         if kind == "video" and frame == page.main_frame and any(p.stat().st_size > 50 * 1024 * 1024 for p in files):
             try:
-                loaded = cdp_file(page, files)
+                loaded = cdp_file(page, files, kind=kind)
             except BrowserError:
                 pass
         if not loaded:
             try:
                 element.set_input_files([str(p.resolve()) for p in files], timeout=90000)
             except BrowserError:
-                if kind != "video" or frame != page.main_frame or not cdp_file(page, files):
+                if frame != page.main_frame or not cdp_file(page, files, kind=kind):
                     raise NeedsManual("Chưa nạp được file vào Studio; giữ profile để kiểm tra.") from None
     report("[85%] Chờ TikTok tải và mã hóa nội dung (12s)")
     control.wait(12)

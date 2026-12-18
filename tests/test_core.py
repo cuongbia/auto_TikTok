@@ -194,6 +194,28 @@ class StoreTests(unittest.TestCase):
         self.store.release_unsubmitted("job")
         self.assertEqual(self.store.media_history(), [])
 
+    def test_photo_random_min_max_range_and_separate_photo_dir(self):
+        photo_dir = Path(self.temp.name) / "photos"
+        photo_dir.mkdir()
+        for i in range(4):
+            (photo_dir / f"p{i}.jpg").write_bytes(f"photo-{i}".encode())
+        settings = dict(DEFAULT_SETTINGS, media_dir=str(self.temp.name), photo_dir=str(photo_dir),
+                        media_kind="photo", photo_min=2, photo_max=4)
+        with patch("autotik.media.random.randint", return_value=3):
+            files, _ = reserve_media(self.store, self.account, settings, "job_p1")
+        self.assertEqual(len(files), 3)
+        self.assertTrue(all(f.parent == photo_dir for f in files))
+        self.store.release_unsubmitted("job_p1")
+        # If target rolls above available count (4) but >= min (3), still succeeds with 4 photos.
+        with patch("autotik.media.random.randint", return_value=6):
+            files, _ = reserve_media(self.store, self.account, dict(settings, photo_min=3, photo_max=6), "job_p2")
+        self.assertEqual(len(files), 4)
+        self.store.release_unsubmitted("job_p2")
+        with self.assertRaises(AppError):
+            reserve_media(self.store, self.account, dict(settings, photo_min=5, photo_max=3), "job_p3")
+        with self.assertRaises(AppError):
+            reserve_media(self.store, self.account, dict(settings, photo_min=5, photo_max=6), "job_p4")
+
 
 class GPMTests(unittest.TestCase):
     def settings(self, mode):
@@ -459,6 +481,15 @@ class RotationTests(unittest.TestCase):
         settings = dict(DEFAULT_SETTINGS, caption="  Giữ nguyên {id}  ", hashtags="test #test #vn")
         self.assertEqual(build_caption({"account_id": "one"}, [Path("a.mp4")], settings), "Giữ nguyên one #test #vn")
 
+    def test_caption_and_hashtag_toggles(self):
+        base = dict(DEFAULT_SETTINGS, caption_mode="templates", captions="", caption="Hello", hashtags="a #b")
+        self.assertEqual(build_caption({"account_id": "one"}, [Path("a.mp4")],
+                                       dict(base, caption_enabled=False, hashtags_enabled=True)), "#a #b")
+        self.assertEqual(build_caption({"account_id": "one"}, [Path("a.mp4")],
+                                       dict(base, caption_mode="manual", caption_enabled=True, hashtags_enabled=False)), "Hello")
+        self.assertEqual(build_caption({"account_id": "one"}, [Path("a.mp4")],
+                                       dict(base, caption_enabled=False, hashtags_enabled=False)), "")
+
 
 class SchedulerTests(unittest.TestCase):
     def test_same_endpoint_serial_other_endpoint_parallel(self):
@@ -655,6 +686,18 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(saved["user_id"], uid)
         self.assertEqual(saved["created_date"], "15/06/2021")
         self.assertEqual(saved["followers"], "87")
+
+    def test_upload_photo_mode_uses_photo_kind_even_when_default_is_video(self):
+        seen_kinds = []
+        def capture_upload(page, files, caption, kind, control, report, on_submit):
+            seen_kinds.append(kind)
+            on_submit()
+        with patch("autotik.engine.reserve_media", return_value=([Path("a.jpg"), Path("b.jpg")], "cap")) as reserve, \
+             patch("autotik.engine.tiktok.upload", side_effect=capture_upload):
+            self.engine._worker(self.account, self.job, "upload_photo", 0)
+        self.assertEqual(reserve.call_args.args[2]["media_kind"], "photo")
+        self.assertEqual(seen_kinds, ["photo"])
+        self.assertEqual(self.store.db.execute("SELECT state FROM jobs WHERE id=?", (self.job,)).fetchone()[0], "completed")
 
 
 if __name__ == "__main__":

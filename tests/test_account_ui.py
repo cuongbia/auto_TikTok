@@ -200,13 +200,14 @@ class AccountUITests(unittest.TestCase):
             engine = factory.return_value
             engine.running = False
             engine.progress = {}
-            for i, mode in enumerate(("upload", "interact", "login"), 1):
+            for i, mode in enumerate(("upload", "upload_photo", "interact", "login"), 1):
                 w.run_mode.setCurrentIndex(i)
                 w.run_button.click()
                 accounts, launched = engine.start.call_args.args
                 self.assertEqual(launched, mode)
                 self.assertEqual(len(accounts), 3)
-                self.assertEqual(factory.call_args.args[1]["media_kind"], "video" if mode == "upload" else "photo")
+                expected_kind = "video" if mode == "upload" else "photo"
+                self.assertEqual(factory.call_args.args[1]["media_kind"], expected_kind)
                 self.assertEqual(self.store.settings()["media_kind"], "photo")
                 self.assertFalse(w.run_mode.isEnabled())
                 self.assertEqual(w.run_mode.currentData(), mode)
@@ -214,9 +215,34 @@ class AccountUITests(unittest.TestCase):
                 self.assertTrue(w.run_mode.isEnabled())
                 self.assertIsNone(w.run_mode.currentData())
                 self.assertEqual(len(w.selected()), 3)
-            self.assertEqual(engine.start.call_count, 3)
+            self.assertEqual(engine.start.call_count, 4)
             self.assertTrue(all(a["workflow"] == "full" for a in self.store.accounts()))
         w.engine = None
+
+    def test_photo_min_max_validation_and_persistence(self):
+        w = self.window
+        w.inputs["photo_min"][1].setValue(5)
+        w.inputs["photo_max"][1].setValue(3)
+        with patch.object(QMessageBox, "warning") as warn:
+            self.assertFalse(w.save_settings())
+            self.assertTrue(warn.called)
+        w.inputs["photo_min"][1].setValue(2)
+        w.inputs["photo_max"][1].setValue(6)
+        self.assertTrue(w.save_settings())
+        saved = self.store.settings()
+        self.assertEqual((saved["photo_min"], saved["photo_max"]), (2, 6))
+
+    def test_caption_and_hashtag_toggles_persist_and_disable_inputs(self):
+        w = self.window
+        w.inputs["caption_enabled"][1].setChecked(False)
+        w.inputs["hashtags_enabled"][1].setChecked(False)
+        self.assertFalse(w.inputs["caption_mode"][1].isEnabled())
+        self.assertFalse(w.inputs["caption"][1].isEnabled())
+        self.assertFalse(w.inputs["captions"][1].isEnabled())
+        self.assertFalse(w.inputs["hashtags"][1].isEnabled())
+        self.assertTrue(w.save_settings())
+        saved = self.store.settings()
+        self.assertEqual((saved["caption_enabled"], saved["hashtags_enabled"]), (False, False))
 
     def test_selected_count_keeps_hidden_checked_accounts_in_queue(self):
         self.window.select_all(True)

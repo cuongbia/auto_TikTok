@@ -9,7 +9,7 @@ from playwright.sync_api import sync_playwright
 
 from .gpm import GPM
 from .media import reserve_media
-from .media import queue_posted_video_cleanup, cleanup_posted_videos
+from .media import queue_posted_video_cleanup, queue_posted_photo_cleanup, cleanup_posted_videos
 from .browser import connect_ready, existing_page, restore_window, browser_process
 from .models import AppError, Cancelled, NeedsManual, UpdateCheckpoint, parse_proxy
 from . import tiktok
@@ -317,7 +317,8 @@ class Engine:
             gpm.check_target()
             if spec.raw:
                 gpm.verify_proxy(account["profile_id"], spec.raw)
-            has_actions = (mode in ("interact", "full") and "interact" not in done) or (mode in ("upload", "full") and "upload" not in done)
+            media_kind = "photo" if mode == "upload_photo" else self.settings["media_kind"]
+            has_actions = (mode in ("interact", "full") and "interact" not in done) or (mode in ("upload", "upload_photo", "full") and "upload" not in done)
             previous_cdp = self.store.session(account["profile_id"])
             previous_process = self.store.session_process(account["profile_id"])
             if (previous_cdp or previous_process) and (gpm.cdp_state(previous_cdp, previous_process) if previous_process else gpm.cdp_state(previous_cdp)) == "closed":
@@ -375,7 +376,7 @@ class Engine:
                         info = dict(account.get("info", {}), **identity)
                         self.store.update(key, info=info)
                     completed("login")
-                elif mode != "upload" and not (mode == "full" and "interact" in done):
+                elif mode not in ("upload", "upload_photo") and not (mode == "full" and "interact" in done):
                     # Upload checks the Studio session directly, without relying on feed icons.
                     stage = "session"
                     tiktok.require_login(page, self.control)
@@ -387,7 +388,7 @@ class Engine:
                                     save_progress=lambda: self.store.checkpoint(job, progress))
                     completed("interact")
                 self.control.boundary()
-                if mode in ("upload", "full") and "upload" not in done:
+                if mode in ("upload", "upload_photo", "full") and "upload" not in done:
                     stage = "upload"
                     media = self.store.job_media(job)
                     if any(r["state"] == "submitted" for r in media):
@@ -402,20 +403,22 @@ class Engine:
                             if not path.is_file() or digest_file(path, self.control.check) != record["digest"]:
                                 raise NeedsManual("File đã chọn trước cập nhật bị đổi hoặc mất. Kiểm tra nội dung.")
                     else:
-                        files, caption = reserve_media(self.store, account, self.settings, job, self.control.check)
+                        files, caption = reserve_media(self.store, account, dict(self.settings, media_kind=media_kind), job, self.control.check)
                     def on_submit():
                         nonlocal submitted
                         self.store.media_state(job, "submitted")
                         submitted = True
                     if "upload" not in done:
-                        tiktok.upload(page, files, caption, self.settings["media_kind"], self.control, report, on_submit)
+                        tiktok.upload(page, files, caption, media_kind, self.control, report, on_submit)
                         self.store.media_state(job, "confirmed")
                         completed("upload")
-                if mode in ("upload", "full") and "upload" in done:
+                if mode in ("upload", "upload_photo", "full") and "upload" in done:
                     stage = "post_settle"
                     # Older run snapshots never opted into deleting source files.
-                    if self.settings.get("delete_video_after_post", False) and self.settings["media_kind"] == "video":
+                    if self.settings.get("delete_video_after_post", False) and media_kind == "video":
                         queue_posted_video_cleanup(self.store, job)
+                    elif self.settings.get("delete_photo_after_post", False) and media_kind == "photo":
+                        queue_posted_photo_cleanup(self.store, job)
                     if "post_settle" not in done:
                         tiktok.finish_upload(page, self.control, report,
                                              progress.setdefault("post_settle", {}),
