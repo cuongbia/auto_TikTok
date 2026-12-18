@@ -83,7 +83,7 @@ class BrowserTests(unittest.TestCase):
                 return "012345"
         logs = []
         with patch("autotik.tiktok.mail_provider", return_value=Mail()):
-            result = tiktok.login(self.page, dict(parse_account("id|fixture@example.com|pass").__dict__), dict(DEFAULT_SETTINGS, mail_api_key="fixture_key"), self.control, logs.append)
+            result = tiktok.login(self.page, dict(parse_account("id|fixture@1mailapi.com|pass").__dict__), dict(DEFAULT_SETTINGS, mail_api_key="fixture_key"), self.control, logs.append)
         self.assertEqual(result["username"], "fixture_user")
         self.assertEqual(self.page.evaluate("sessionStorage.getItem('method')"), "email")
         self.assertIsNone(self.page.evaluate("sessionStorage.getItem('phone')"))
@@ -244,7 +244,7 @@ class BrowserTests(unittest.TestCase):
         <button type='submit' onclick="document.body.innerHTML='&lt;a data-e2e=nav-profile&gt;Profile&lt;/a&gt;'">Log in</button>"""
         provider = type("Mail", (), {"baseline": lambda *a: (_ for _ in ()).throw(AppError("mail unavailable"))})()
         with patch("autotik.tiktok.mail_provider", return_value=provider):
-            result = tiktok.login(self.page, dict(parse_account("id|fixture@example.com|password").__dict__), dict(DEFAULT_SETTINGS, mail_api_key="fixture_key"), self.control, lambda text: None)
+            result = tiktok.login(self.page, dict(parse_account("id|fixture@1mailapi.com|password").__dict__), dict(DEFAULT_SETTINGS, mail_api_key="fixture_key"), self.control, lambda text: None)
         self.assertEqual(result["username"], "fixture_user")
 
     def test_email_login_uses_mail_not_id_and_verifies_otp(self):
@@ -278,7 +278,7 @@ class BrowserTests(unittest.TestCase):
         with patch("autotik.tiktok.mail_provider") as provider:
             provider.return_value.baseline.return_value = set()
             provider.return_value.wait_code.return_value = "000000"
-            account = dict(parse_account("id|fixture@example.com|pass").__dict__)
+            account = dict(parse_account("id|fixture@1mailapi.com|pass").__dict__)
             result = tiktok.login(self.page, account, dict(DEFAULT_SETTINGS, mail_api_key="fixture"), self.control, report)
         self.assertEqual(result["username"], "fixture_user")
         self.assertTrue(any("120 giây" in message for message in reports))
@@ -307,9 +307,76 @@ class BrowserTests(unittest.TestCase):
     def test_otp_without_key_points_to_settings_instead_of_generic_form_error(self):
         self.login_html = """<input name='username'><input type='password'>
         <button type='submit' onclick="document.body.innerHTML='&lt;input name=code&gt;'">Log in</button>"""
-        account = dict(parse_account("id|fixture@example.com|password").__dict__)
+        account = dict(parse_account("id|fixture@1mailapi.com|password").__dict__)
         with self.assertRaisesRegex(NeedsManual, "API key"):
             tiktok.login(self.page, account, dict(DEFAULT_SETTINGS, mail_api_key=""), self.control, lambda _: None)
+
+    def test_mailtm_login_verifies_otp_without_1mail_api_key(self):
+        self.login_html = """<input name='username'><input type='password'>
+        <button data-e2e='login-button' onclick="document.querySelector('#otp').style.display='block'">Log in</button>
+        <div id='otp' style='display:none'><input name='code'>
+        <button data-e2e='verify-button' onclick="sessionStorage.setItem('otp',document.querySelector('input[name=code]').value);
+        document.body.innerHTML='&lt;a data-e2e=nav-profile href=/@fixture_user&gt;Profile&lt;/a&gt;'">Verify</button></div>"""
+        account = dict(parse_account("id|fixture@dcpa.net|mailpass|tikpass").__dict__)
+        class Mail:
+            def baseline(self, control=None):
+                return {"old"}
+            def wait_code(self, baseline, control, seconds):
+                assert baseline == {"old"}
+                return "054321"
+        with patch("autotik.tiktok.mail_provider", return_value=Mail()):
+            result = tiktok.login(self.page, account, dict(DEFAULT_SETTINGS, mail_api_key=""), self.control, lambda _: None)
+        self.assertEqual(result["username"], "fixture_user")
+        self.assertEqual(self.page.evaluate("sessionStorage.getItem('otp')"), "054321")
+
+    def test_mailtm_otp_without_mail_password_raises_actionable_error(self):
+        self.login_html = """<input name='username'><input type='password'>
+        <button type='submit' onclick="document.body.innerHTML='&lt;input name=code&gt;'">Log in</button>"""
+        account = dict(parse_account("id|fixture@dcpa.net|password").__dict__)
+        with self.assertRaisesRegex(NeedsManual, "mật khẩu mail"):
+            tiktok.login(self.page, account, dict(DEFAULT_SETTINGS, mail_api_key=""), self.control, lambda _: None)
+
+    def test_verify_identity_custom_div_and_iframe_next_buttons_click_automatically(self):
+        for kind in ("role_div", "plain_div", "iframe"):
+            with self.subTest(kind=kind):
+                reports = []
+                if kind == "iframe":
+                    self.frame_html = """<div class='verify-card'>
+                        <h2>Verify identity</h2>
+                        <input placeholder='Enter code' oninput="if(this.value.length===6)btn.removeAttribute('aria-disabled')">
+                        <div>Resend code 21s</div>
+                        <div id='btn' role='button' aria-disabled='true'
+                             onclick="parent.sessionStorage.setItem('otp',document.querySelector('input').value);
+                             parent.document.body.innerHTML='<a data-e2e=nav-profile href=/@fixture_user>Profile</a>'">Tiếp</div>
+                    </div>"""
+                    self.login_html = """<input name='username'><input type='password'>
+                    <button type='submit' onclick="document.body.insertAdjacentHTML('beforeend','<iframe src=/fixture_upload_frame style=position:fixed;inset:0;width:100%;height:100%></iframe>')">Log in</button>"""
+                else:
+                    role_attr = "role='button'" if kind == "role_div" else "class='pc-btn-disabled' style='cursor:pointer'"
+                    enable_js = "btn.removeAttribute('aria-disabled')" if kind == "role_div" else "btn.className='pc-btn'"
+                    extra_attr = "aria-disabled='true'" if kind == "role_div" else ""
+                    self.login_html = f"""<input name='username'><input type='password'>
+                    <button type='submit' onclick="modal.hidden=false">Log in</button>
+                    <div id='modal' hidden style='position:fixed;inset:0;background:white'>
+                        <h2>Verify identity</h2>
+                        <p>Verify your identity by entering the code sent to p***6@somoj.com.</p>
+                        <input placeholder='Enter code' oninput="if(this.value.length===6){enable_js}">
+                        <div>Resend code 21s</div>
+                        <div id='btn' {role_attr} {extra_attr}
+                             onclick="sessionStorage.setItem('otp',modal.querySelector('input').value);
+                             document.body.innerHTML='<a data-e2e=nav-profile href=/@fixture_user>Profile</a>'"><span>Next</span></div>
+                    </div>"""
+                account = dict(parse_account("id|fixture@somoj.com|mailpass|tikpass").__dict__)
+                class Mail:
+                    def baseline(inner, control=None):
+                        return {"old"}
+                    def wait_code(inner, baseline, control, seconds):
+                        return "624225"
+                with patch("autotik.tiktok.mail_provider", return_value=Mail()):
+                    result = tiktok.login(self.page, account, dict(DEFAULT_SETTINGS, mail_api_key=""), self.control, reports.append)
+                self.assertEqual(result["username"], "fixture_user")
+                self.assertEqual(self.page.evaluate("sessionStorage.getItem('otp')"), "624225")
+                self.assertFalse(any("thủ công" in msg for msg in reports))
 
     def test_studio_session_recovers_after_delayed_login_screen_without_avatar(self):
         self.timeout_patch.stop()

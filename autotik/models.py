@@ -29,18 +29,30 @@ class Credentials:
     provider: str = "webmail"
 
 
+WEBMAIL_1MAIL_DOMAINS = {"1mailapi.com", "hncmail.com", "hncmail.shop"}
+HOTMAIL_DOMAINS = {"hotmail.com", "outlook.com", "live.com", "hotmail.com.vn", "outlook.com.vn"}
+
+
+def provider_for_email(email: str) -> str:
+    domain = str(email).strip().rsplit("@", 1)[-1].lower()
+    if domain in HOTMAIL_DOMAINS:
+        return "hotmail"
+    if domain in WEBMAIL_1MAIL_DOMAINS:
+        return "webmail"
+    return "mailtm"
+
+
 def parse_account(line: str) -> Credentials:
     fields = [part.strip() for part in line.strip().split("|")]
     if len(fields) not in (3, 4) or not all(fields):
-        raise AppError("Dùng id|mail|mk hoặc id|hotmail|mkhotmail|mk, không để trống trường.")
+        raise AppError("Dùng id|mail|mk hoặc id|mail|mkmail|mk, không để trống trường.")
     identity, email = fields[:2]
     if not re.fullmatch(r"[^\s@|]+@[^\s@|]+\.[^\s@|]+", email):
         raise AppError("Trường thứ hai phải là địa chỉ email, không phải ID.")
-    domain = email.rsplit("@", 1)[1].lower()
-    hotmail = domain in {"hotmail.com", "outlook.com", "live.com", "hotmail.com.vn", "outlook.com.vn"}
+    provider = provider_for_email(email)
     if len(fields) == 4:
-        return Credentials(identity, email, fields[3], fields[2], "hotmail")
-    return Credentials(identity, email, fields[2], "", "hotmail" if hotmail else "webmail")
+        return Credentials(identity, email, fields[3], fields[2], provider)
+    return Credentials(identity, email, fields[2], "", provider)
 
 
 @dataclass(frozen=True)

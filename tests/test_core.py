@@ -8,9 +8,9 @@ from unittest.mock import patch, MagicMock
 
 from autotik.engine import Control, Engine, resources_for, rotate_proxy
 from autotik.gpm import GPM
-from autotik.mail import Hotmail, WebMail, mail_provider
+from autotik.mail import Hotmail, MailTM, WebMail, mail_configured, mail_provider
 from autotik.media import reserve_media, build_caption
-from autotik.models import AppError, Cancelled, DEFAULT_SETTINGS, NeedsManual, parse_account, parse_proxy
+from autotik.models import AppError, Cancelled, DEFAULT_SETTINGS, NeedsManual, parse_account, parse_proxy, provider_for_email
 from autotik.store import Store
 
 
@@ -58,9 +58,19 @@ class FastControl:
 
 class ParsingTests(unittest.TestCase):
     def test_webmail_login_is_second_field(self):
-        c = parse_account("display_id|user@example.com|tik_password")
-        self.assertEqual((c.account_id, c.email, c.password, c.provider),
-                         ("display_id", "user@example.com", "tik_password", "webmail"))
+        for domain in ("1mailapi.com", "hncmail.com", "hncmail.shop"):
+            with self.subTest(domain=domain):
+                c = parse_account(f"display_id|user@{domain}|tik_password")
+                self.assertEqual((c.account_id, c.email, c.password, c.provider),
+                                 ("display_id", f"user@{domain}", "tik_password", "webmail"))
+
+    def test_mailtm_domains_and_four_fields(self):
+        for domain in ("dcpa.net", "bugfoo.com", "example.com"):
+            with self.subTest(domain=domain):
+                self.assertEqual(provider_for_email(f"user@{domain}"), "mailtm")
+                c = parse_account(f"display_id|user@{domain}|mail_password|tik_password")
+                self.assertEqual((c.email, c.mail_password, c.password, c.provider),
+                                 (f"user@{domain}", "mail_password", "tik_password", "mailtm"))
 
     def test_hotmail_passwords_are_distinct(self):
         c = parse_account("display_id|user@hotmail.com|mail_password|tik_password")
@@ -310,9 +320,12 @@ class MailTests(unittest.TestCase):
 
     def setUp(self):
         self.rate = patch("autotik.mail.rate_limit")
+        self.mailtm_rate = patch("autotik.mail.mailtm_rate_limit")
         self.rate.start()
+        self.mailtm_rate.start()
 
     def tearDown(self):
+        self.mailtm_rate.stop()
         self.rate.stop()
 
     def test_hotmail_post_password_is_mail_password(self):
@@ -355,8 +368,64 @@ class MailTests(unittest.TestCase):
         http = Session([Response([{"id": 1, "subject": "TikTok 111111"}]),
                         Response([{"id": 1, "subject": "TikTok 111111"}, {"id": 2, "subject": "TikTok code"}]),
                         Response({"body": "Your TikTok 6-digit code is 000456"})])
-        provider = WebMail("x@example.com", "key", http)
+        provider = WebMail("x@1mailapi.com", "key", http)
         self.assertEqual(provider.wait_code(provider.baseline(), FastControl()), "000456")
+
+    def test_mailtm_provider_needs_no_1mail_api_key_and_resolves_old_db_provider(self):
+        account = {"email": "user@dcpa.net", "mail_password": "mailpass", "provider": "hotmail"}
+        self.assertTrue(mail_configured(account, dict(DEFAULT_SETTINGS, mail_api_key="")))
+        provider = mail_provider(account, dict(DEFAULT_SETTINGS, mail_api_key=""))
+        self.assertIsInstance(provider, MailTM)
+        with self.assertRaisesRegex(NeedsManual, "mật khẩu mail"):
+            mail_provider({"email": "user@dcpa.net", "mail_password": "", "provider": "mailtm"}, DEFAULT_SETTINGS)
+
+    def test_mailtm_token_hydra_baseline_detail_and_html_strip(self):
+        http = Session([
+            Response({"id": "acc1", "token": "jwt-token-1"}),
+            Response({"hydra:member": [{"id": "m1", "from": {"name": "TikTok", "address": "no-reply@tiktok.com"}, "subject": "111111 is your code"}]}),
+            Response({"hydra:member": [
+                {"id": "m2", "from": {"name": "Other", "address": "news@other.com"}, "subject": "Welcome"},
+                {"id": "m1", "from": {"name": "TikTok", "address": "no-reply@tiktok.com"}, "subject": "111111 is your code"},
+            ]}),
+            Response({"id": "m2", "from": {"name": "Other", "address": "news@other.com"}, "subject": "Welcome", "text": "Code 222222"}),
+            Response({"hydra:member": [
+                {"id": "m3", "from": {"name": "TikTok", "address": "register@account.tiktok.com"}, "subject": "Verification code", "intro": "Use this code"},
+                {"id": "m2", "from": {"name": "Other", "address": "news@other.com"}, "subject": "Welcome"},
+                {"id": "m1", "from": {"name": "TikTok", "address": "no-reply@tiktok.com"}, "subject": "111111 is your code"},
+            ]}),
+            Response({
+                "id": "m3",
+                "from": {"name": "TikTok", "address": "register@account.tiktok.com"},
+                "subject": "Verification code",
+                "text": "",
+                "html": ["<style>.c{color:#123456;}</style><div data-id='999999'>Your TikTok code is <b>004321</b></div>"],
+            }),
+        ])
+        provider = MailTM("user@dcpa.net", "mail-secret", http)
+        baseline = provider.baseline()
+        control = FastControl()
+        self.assertEqual(provider.wait_code(baseline, control), "004321")
+        self.assertEqual(http.calls[0][0], "POST")
+        self.assertEqual(http.calls[0][1], "https://api.mail.tm/token")
+        self.assertEqual(http.calls[0][2]["json"], {"address": "user@dcpa.net", "password": "mail-secret"})
+        self.assertEqual(http.calls[1][2]["headers"]["Authorization"], "Bearer jwt-token-1")
+        self.assertEqual(control.waits, [3])
+
+    def test_mailtm_refreshes_expired_token_and_hides_secret_on_error(self):
+        http = Session([
+            Response({"id": "acc1", "token": "jwt-old"}),
+            Response({}, 401),
+            Response({"id": "acc1", "token": "jwt-fresh"}),
+            Response([{"id": "m9", "from": {"name": "TikTok"}, "subject": "012345 is your 6-digit code"}]),
+        ])
+        provider = MailTM("user@dcpa.net", "secret-mail-pass", http)
+        self.assertEqual(provider.baseline(), {"m9"})
+        self.assertEqual(http.calls[-1][2]["headers"]["Authorization"], "Bearer jwt-fresh")
+        for status in (401, 429):
+            bad = MailTM("user@dcpa.net", "secret-mail-pass", Session([Response({}, status)]))
+            with self.subTest(status=status), self.assertRaises(AppError) as caught:
+                bad.baseline()
+            self.assertNotIn("secret-mail-pass", str(caught.exception))
 
 
 class RotationTests(unittest.TestCase):

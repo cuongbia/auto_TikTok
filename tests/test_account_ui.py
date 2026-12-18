@@ -328,6 +328,18 @@ class AccountUITests(unittest.TestCase):
         provider.return_value.baseline.assert_called_once_with()
         provider.return_value.wait_code.assert_not_called()
 
+    def test_check_mail_allows_mailtm_without_1mail_api_key(self):
+        self.store.import_accounts([parse_account("mtm|user@dcpa.net|mailpass|tikpass")])
+        self.window.refresh()
+        target = next(a for a in self.store.accounts() if a["email"] == "user@dcpa.net")
+        self.window.inputs["mail_api_key"][1].setText("")
+        self.window.model.checked = {target["key"]}
+        with patch("autotik.mail.mail_provider") as provider, patch("autotik.ui.QMessageBox.information") as info:
+            self.window.check_mail()
+            self.wait_for_idle()
+        provider.return_value.baseline.assert_called_once_with()
+        self.assertIn("Mail.tm", info.call_args.args[2])
+
     def test_right_click_unselected_row_does_not_use_other_checked_rows(self):
         rows = self.store.accounts()
         self.window.model.checked.add(rows[0]["key"])

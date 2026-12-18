@@ -2,8 +2,9 @@
 import random
 import re
 from urllib.parse import urlsplit
-from playwright.sync_api import TimeoutError as BrowserTimeout
+from playwright.sync_api import Error as BrowserError
 from . import tiktok as web
+from .mail import mail_configured
 from .models import NeedsManual, AppError
 
 PROFILE_URL = "https://www.tiktok.com/profile"
@@ -13,7 +14,31 @@ OTP_SELECTORS = [
     "input[autocomplete='one-time-code']", "input[name='code']",
     "input[placeholder*='Nhập mã gồm 6 chữ số']", "input[placeholder*='6-digit']",
     "input[placeholder*='chữ số']", "input[placeholder*='Enter code']",
+    "input[placeholder*='Nhập mã']", "input[placeholder*='mã xác minh']",
+    "input[placeholder*='verification code' i]", "input[maxlength='6']:not([type='password'])",
 ]
+CONFIRM_TEXT = re.compile(r"^\s*(?:Tiếp|Next|Xác\s+nhận|Tiếp\s+tục|Continue|Verify)\s*$", re.I)
+SEND_CODE_TEXT = re.compile(r"^\s*(?:Send\s+code|Gửi\s+mã)\s*$", re.I)
+
+
+def scopes(page):
+    return list(page.frames)
+
+
+def ready_control(element):
+    try:
+        if not element.is_visible() or not element.is_enabled():
+            return False
+        if element.get_attribute("disabled") is not None:
+            return False
+        if any((element.get_attribute(name) or "").lower() == "true"
+               for name in ("aria-disabled", "data-disabled", "data-loading")):
+            return False
+        if re.search(r"(?:^|[\s_-])disabled(?:$|[\s_-])", (element.get_attribute("class") or "").lower()):
+            return False
+        return not element.evaluate("el => !!el.closest(\"[aria-disabled='true'],[disabled]\")")
+    except BrowserError:
+        return False
 
 
 def type_value(locator, text, control):
@@ -26,26 +51,109 @@ def type_value(locator, text, control):
 
 
 def otp_boxes(page):
-    split = [e for e in page.locator("input[maxlength='1']").all() if e.is_visible()]
-    if 4 <= len(split) <= 8:
-        return split
-    box = web.visible(page, OTP_SELECTORS)
-    if box:
-        return [box]
-    dialog = web.visible(page, ["[role='dialog']:has-text('code')", "[role='dialog']:has-text('chữ số')",
-                               "[role='dialog']:has-text('xác minh')"])
-    if dialog:
-        box = web.visible(dialog, ["input[class*='tux-input']:not([type='password'])"])
-        if box:
-            return [box]
+    for frame in scopes(page):
+        try:
+            split = [e for e in frame.locator("input[maxlength='1']").all() if e.is_visible()]
+            if 4 <= len(split) <= 8:
+                return split
+            box = web.visible(frame, OTP_SELECTORS)
+            if box:
+                return [box]
+            dialog = web.visible(frame, ["[role='dialog']:has-text('code')", "[role='dialog']:has-text('chữ số')",
+                                         "[role='dialog']:has-text('xác minh')", "[role='dialog']:has-text('Verify')"])
+            if dialog:
+                box = web.visible(dialog, ["input[class*='tux-input']:not([type='password'])",
+                                           "input:not([type='password']):not([type='hidden'])"])
+                if box:
+                    return [box]
+        except BrowserError:
+            continue
     return []
 
 
 def email_method(page):
-    return web.visible(page, ["div[class*='pc-home-item']:has-text('Email')",
-                              "div[class*='pc-home-item-content']:has-text('Email')",
-                              "[role='dialog'] button:has-text('Email')",
-                              "[role='dialog'] [role='button']:has-text('Email')"])
+    for frame in scopes(page):
+        found = web.visible(frame, [
+            "div[class*='pc-home-item']:has-text('Email')",
+            "div[class*='pc-home-item-content']:has-text('Email')",
+            "[role='dialog'] button:has-text('Email')",
+            "[role='dialog'] [role='button']:has-text('Email')",
+            "[role='dialog'] [role='radio']:has-text('Email')",
+            "[role='dialog'] li:has-text('Email')",
+            "[role='dialog'] label:has-text('Email')",
+        ])
+        if found:
+            return found
+    return None
+
+
+def send_code_button(page):
+    for frame in scopes(page):
+        try:
+            candidates = frame.get_by_role("button", name=SEND_CODE_TEXT).or_(
+                frame.locator("button, [role='button'], a").filter(has_text=SEND_CODE_TEXT))
+            for item in candidates.all()[:8]:
+                if ready_control(item):
+                    return item
+        except BrowserError:
+            continue
+    return None
+
+
+def confirm_button(page):
+    for frame in scopes(page):
+        try:
+            priority = [
+                frame.locator("[role='dialog'] button, [role='dialog'] [role='button']").filter(has_text=CONFIRM_TEXT),
+                frame.locator("button[data-e2e='verify-button'], [role='dialog'] button[type='submit']"),
+                frame.get_by_role("button", name=CONFIRM_TEXT),
+                frame.locator("button, [role='button'], a").filter(has_text=CONFIRM_TEXT),
+            ]
+            for locator in priority:
+                for candidate in locator.all()[:12]:
+                    if not ready_control(candidate):
+                        continue
+                    try:
+                        candidate.click(trial=True, timeout=600)
+                        return candidate
+                    except BrowserError:
+                        continue
+            for candidate in frame.get_by_text(CONFIRM_TEXT).all()[:12]:
+                if not ready_control(candidate):
+                    continue
+                is_action = candidate.evaluate(r"""el => {
+                    if (el.closest('input, textarea, [contenteditable=true]')) return false;
+                    const style = window.getComputedStyle(el);
+                    const clickable = style.cursor === 'pointer' || !!el.closest('[class*=btn],[class*=button],[class*=Button],[role=button]');
+                    for (let box = el.parentElement; box && box !== document.body; box = box.parentElement) {
+                        const text = box.innerText || '';
+                        if (box.getAttribute('role') === 'dialog'
+                            || (/Verify|Xác\s*minh|Resend|Gửi\s*lại|6-digit|chữ\s*số|code/i.test(text)
+                                && !box.querySelector('input[type=password]'))) {
+                            return true;
+                        }
+                    }
+                    return clickable;
+                }""")
+                if not is_action:
+                    continue
+                try:
+                    candidate.click(trial=True, timeout=600)
+                    return candidate
+                except BrowserError:
+                    continue
+            if not web.visible(page, ["input[type='password']"]):
+                for candidate in frame.locator("button[type='submit']").all()[:6]:
+                    if not ready_control(candidate):
+                        continue
+                    try:
+                        candidate.click(trial=True, timeout=600)
+                        return candidate
+                    except BrowserError:
+                        continue
+        except BrowserError:
+            continue
+    return None
 
 
 def session_cookie(page):
@@ -107,7 +215,7 @@ def login(page, account, settings, control, report, provider_factory):
     type_value(password, account["password"], control)
     control.wait(random.uniform(.5, 1))
     provider, baseline = None, None
-    if settings.get("mail_api_key"):
+    if mail_configured(account, settings):
         try:
             provider = provider_factory(account, settings)
             baseline = provider.baseline(control)
@@ -132,19 +240,17 @@ def login(page, account, settings, control, report, provider_factory):
     if authenticated(page):
         return profile_identity(page, control, report, settle=True)
     method = email_method(page)
-    if not settings.get("mail_api_key", "").strip():
-        raise NeedsManual("TikTok yêu cầu OTP nhưng máy này chưa có API key mail. Vào Cài đặt > API key 1Mail rồi chạy lại đăng nhập.")
+    if provider is None:
+        provider = provider_factory(account, settings)
     if method:
-        if provider is None:
-            provider = provider_factory(account, settings)
         baseline = provider.baseline(control)
         report("[60%] Popup xác minh: chọn Email")
         method.click()
     boxes = web.wait_for(page, lambda: otp_boxes(page), control, 15)
     if not boxes or provider is None:
         raise NeedsManual("Chưa có form OTP hoặc mốc thư mới; giữ profile để kiểm tra.")
-    send = web.visible(page, ["button:has-text('Send code')", "button:has-text('Gửi mã')"])
-    if send and send.is_enabled():
+    send = send_code_button(page)
+    if send:
         baseline = provider.baseline(control)
         control.check()
         send.click()
@@ -166,21 +272,17 @@ def login(page, account, settings, control, report, provider_factory):
     control.wait(1)
     if authenticated(page):
         return profile_identity(page, control, report, settle=True)
-    selectors = ["[role='dialog'] button:text-is('Tiếp')", "[role='dialog'] button:text-is('Next')",
-                 "button:text-is('Tiếp')", "button:text-is('Next')", "button:text-is('Xác nhận')",
-                 "button:text-is('Tiếp tục')", "button:text-is('Continue')",
-                 "button[data-e2e='verify-button']", "[role='dialog'] button[type='submit']"]
-    if not web.visible(page, ["input[type='password']"]):
-        selectors.append("button[type='submit']")
-    confirm = web.wait_for(page, lambda: next((b for s in selectors for b in page.locator(s).all()
-                                             if b.is_visible() and b.is_enabled()), None), control, 10)
+    confirm = web.wait_for(page, lambda: confirm_button(page), control, 10)
     if confirm:
         report("[80%] Xác nhận OTP bằng Tiếp/Next")
         control.check()
         try:
-            confirm.click()
-        except BrowserTimeout:
-            confirm = None
+            confirm.click(timeout=5000, no_wait_after=True)
+        except BrowserError:
+            try:
+                confirm.evaluate("el => el.click()")
+            except BrowserError:
+                confirm = None
     if not confirm or not web.wait_for(page, lambda: authenticated(page), control, 30):
         report("[80%] Cần thao tác thủ công. Bấm Tiếp trong Chrome để hoàn tất xác minh trong 120 giây.")
         if not web.wait_for(page, lambda: authenticated(page), control, 120):

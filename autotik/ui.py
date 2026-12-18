@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QFrame, QHBox
     QFormLayout, QLabel, QPushButton, QStackedWidget, QTableView, QAbstractItemView, QHeaderView,
     QLineEdit, QPlainTextEdit, QSpinBox, QComboBox, QCheckBox, QFileDialog, QMessageBox, QDialog,
     QDialogButtonBox, QGroupBox, QScrollArea, QInputDialog, QSplitter, QMenu, QStyledItemDelegate,
-    QStyleOptionButton, QStyle, QTableWidget, QTableWidgetItem, QListWidget, QListWidgetItem)
+    QStyleOptionButton, QStyle, QSlider, QTableWidget, QTableWidgetItem, QListWidget, QListWidgetItem)
 from concurrent.futures import ThreadPoolExecutor
 
 from .engine import Engine, resources_for
@@ -28,7 +28,8 @@ from . import __version__
 from .updater import GitHubUpdates, repository, prepare_installer, launch_installer
 from .profiles import Profiles
 from .window import WindowLayout, placement
-from PySide6.QtGui import QPainter, QPen
+from PySide6.QtGui import QPainter, QPen, QBrush, QFont
+from PySide6.QtCore import QRectF
 
 
 class LoadingSpinner(QWidget):
@@ -80,6 +81,109 @@ class ProfileButtonDelegate(QStyledItemDelegate):
             self.window.toggle_profile(model.rows[index.row()]["key"])
             return True
         return False
+
+
+class ToggleSwitch(QCheckBox):
+    """Checkbox drawn as a switch; keeps the QCheckBox API (isChecked/setChecked/toggled)."""
+    def __init__(self, text=""):
+        super().__init__(text)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def sizeHint(self):
+        base = super().sizeHint()
+        return QSize(46 + (base.width() if self.text() else 0), max(26, base.height()))
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+    def paintEvent(self, event):
+        tokens = TOKENS[self.property("theme") or "dark"]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        track = QRectF(2, (self.height() - 20) / 2, 36, 20)
+        on = self.isChecked()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(tokens["primary"] if on else tokens["border"]))
+        painter.drawRoundedRect(track, 10, 10)
+        painter.setBrush(QColor(tokens["on_primary"] if on else tokens["muted"]))
+        knob = 14
+        x = track.right() - knob - 3 if on else track.left() + 3
+        painter.drawEllipse(QRectF(x, track.top() + 3, knob, knob))
+        if self.hasFocus():
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(tokens["focus"]), 2))
+            painter.drawRoundedRect(track.adjusted(-1, -1, 1, 1), 11, 11)
+        if self.text():
+            painter.setPen(QColor(tokens["text"]))
+            painter.drawText(self.rect().adjusted(46, 0, 0, 0), Qt.AlignVCenter | Qt.AlignLeft, self.text())
+
+
+class StatusDelegate(QStyledItemDelegate):
+    """Draws the status column as a coloured pill."""
+    def __init__(self, window):
+        super().__init__(window.table)
+        self.window = window
+
+    def paint(self, painter, option, index):
+        model = self.window.model
+        row = model.rows[index.row()]
+        tokens = TOKENS[self.window.settings["theme"]]
+        if option.state & QStyle.State_Selected:
+            painter.fillRect(option.rect, QColor(tokens["selected"]))
+        color = QColor(tokens[{"ok": "ok", "info": "info", "warn": "warn", "bad": "danger"}[status_kind(row, model.busy_profiles)]])
+        text = str(index.data() or "")
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        metrics = painter.fontMetrics()
+        elided = metrics.elidedText(text, Qt.ElideRight, option.rect.width() - 40)
+        width = metrics.horizontalAdvance(elided) + 30
+        pill = QRectF(option.rect.left() + 6, option.rect.center().y() - 11, width, 22)
+        fill = QColor(color)
+        fill.setAlpha(38)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(fill)
+        painter.drawRoundedRect(pill, 11, 11)
+        painter.setBrush(color)
+        painter.drawEllipse(QRectF(pill.left() + 9, pill.center().y() - 3, 6, 6))
+        painter.setPen(color)
+        painter.drawText(pill.adjusted(21, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, elided)
+        painter.restore()
+
+
+AVATAR_COLORS = ("#e0527d", "#7c6ff0", "#f09a3e", "#2fb8a6", "#3b9fd8", "#b569d9", "#4ead5b")
+
+
+class AvatarDelegate(QStyledItemDelegate):
+    """Shows the downloaded avatar, or a coloured circle with initials when there is none."""
+    def __init__(self, window):
+        super().__init__(window.table)
+        self.window = window
+
+    def paint(self, painter, option, index):
+        model = self.window.model
+        row = model.rows[index.row()]
+        tokens = TOKENS[self.window.settings["theme"]]
+        if option.state & QStyle.State_Selected:
+            painter.fillRect(option.rect, QColor(tokens["selected"]))
+        icon = index.data(Qt.DecorationRole)
+        box = QRectF(option.rect.center().x() - 15, option.rect.center().y() - 15, 30, 30)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        if icon:
+            painter.drawPixmap(box.toRect(), icon.pixmap(30, 30))
+        else:
+            name = str(row.get("account_id") or "?")
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(AVATAR_COLORS[sum(map(ord, name)) % len(AVATAR_COLORS)]))
+            painter.drawEllipse(box)
+            initials = "".join(c for c in name if c.isalnum())[:2].upper() or "?"
+            font = QFont(painter.font())
+            font.setBold(True)
+            font.setPointSize(8)
+            painter.setFont(font)
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(box, Qt.AlignCenter, initials)
+        painter.restore()
 
 
 def label(text, role=None):
@@ -139,6 +243,17 @@ def counter_value(raw):
     return int(digits) if digits.isdecimal() else None
 
 
+def status_kind(row, busy=()):
+    text = str(row.get("status") or "").lower()
+    if "lỗi" in text or "thất bại" in text or "không thể" in text:
+        return "bad"
+    if row.get("profile_id") in busy or text.startswith("đang"):
+        return "info"
+    if "chờ" in text:
+        return "warn"
+    return "ok"
+
+
 def has_tiktok_id(row):
     return str(row["info"].get("username") or "").strip().lstrip("@") not in ("", "--")
 
@@ -160,6 +275,7 @@ class AccountModel(QAbstractTableModel):
         self.pages = 1
         self.filters = {}
         self.sort_mode = ""
+        self.status_filter = ""
         self.groups = {}
         self.hidden_groups = set()
         self.open_profiles = set()
@@ -192,6 +308,8 @@ class AccountModel(QAbstractTableModel):
     def matches(self, row):
         f = self.filters
         if (row.get("group_id") or 0) in self.hidden_groups:
+            return False
+        if self.status_filter and status_kind(row, self.busy_profiles) != self.status_filter:
             return False
         if f.get("no_proxy") and row["proxy"]:
             return False
@@ -268,6 +386,9 @@ class AccountModel(QAbstractTableModel):
             return QColor("#00856b" if self.parent().settings["theme"] == "light" else "#63dfcd")
         if role == Qt.ToolTipRole and col == 11:
             return row["status"]
+        if role == Qt.ForegroundRole and col == 11:
+            token = {"ok": "ok", "info": "info", "warn": "warn", "bad": "danger"}[status_kind(row, self.busy_profiles)]
+            return QColor(TOKENS[self.parent().settings["theme"]][token])
         if role == Qt.ToolTipRole and col == 10:
             proxy = parse_proxy(row["proxy"], allow_empty=True)
             return proxy.display_name if proxy.raw else "Chưa gán"
@@ -296,6 +417,7 @@ class MainWindow(QMainWindow):
         self.tasks = set()
         self.gpm_profiles = []
         self.inputs = {}
+        self.dirty_labels = []
         self.available_release = None
         self.update_pending = False
         self.installing_update = False
@@ -321,12 +443,22 @@ class MainWindow(QMainWindow):
         root_layout.setSpacing(0)
         sidebar = QFrame()
         sidebar.setProperty("role", "sidebar")
-        sidebar.setFixedWidth(205)
+        sidebar.setFixedWidth(224)
         side = QVBoxLayout(sidebar)
         side.setContentsMargins(12, 16, 12, 16)
-        side.addWidget(label("auto_TikTok", "brand"))
-        side.addWidget(label("QUẢN LÝ & TỰ ĐỘNG HÓA", "subtitle"))
-        side.addSpacing(24)
+        brand = QHBoxLayout()
+        logo = QLabel("T")
+        logo.setProperty("role", "logo")
+        logo.setAlignment(Qt.AlignCenter)
+        logo.setFixedSize(34, 34)
+        brand.addWidget(logo)
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        names.addWidget(label("auto_TikTok", "brand"))
+        names.addWidget(label("Quản lý & tự động hóa", "subtitle"))
+        brand.addLayout(names, 1)
+        side.addLayout(brand)
+        side.addSpacing(20)
         self.stack = QStackedWidget()
         self.nav = []
         pages = [("Tài khoản", self.accounts_page), ("Quy trình", self.workflow_page),
@@ -351,7 +483,14 @@ class MainWindow(QMainWindow):
             else:
                 self.stack.addWidget(page)
         side.addStretch()
-        side.addWidget(label("Dữ liệu lưu trên máy\nGPM v3 / Global v1", "subtitle"))
+        status_box = QFrame()
+        status_box.setProperty("role", "side-status")
+        status_layout = QVBoxLayout(status_box)
+        status_layout.setContentsMargins(12, 10, 12, 10)
+        status_layout.setSpacing(2)
+        status_layout.addWidget(label("● GPM v3 / Global v1", "section"))
+        status_layout.addWidget(label(f"Dữ liệu lưu trên máy · v{__version__}", "subtitle"))
+        side.addWidget(status_box)
         root_layout.addWidget(sidebar)
         root_layout.addWidget(self.stack, 1)
         self.setCentralWidget(root)
@@ -405,6 +544,24 @@ class MainWindow(QMainWindow):
     def accounts_page(self, layout):
         self.summary = label("", "subtitle")
         layout.addWidget(self.summary)
+        self.stat_values = {}
+        cards = QHBoxLayout()
+        cards.setSpacing(12)
+        for key, title, tone in (("total", "Tổng tài khoản", ""), ("ok", "Sẵn sàng", "ok"),
+                                 ("info", "Đang chạy", "info"), ("bad", "Cần xử lý", "bad")):
+            card = QFrame()
+            card.setProperty("role", "card")
+            inner = QVBoxLayout(card)
+            inner.setContentsMargins(16, 12, 16, 12)
+            inner.setSpacing(2)
+            inner.addWidget(label(title, "stat-title"))
+            value = label("0", "stat-value")
+            if tone:
+                value.setProperty("tone", tone)
+            inner.addWidget(value)
+            self.stat_values[key] = value
+            cards.addWidget(card, 1)
+        layout.addLayout(cards)
         layout.addLayout(self.row(button("Nhập tài khoản", self.import_accounts, "primary"),
             button("Chọn tất cả", lambda: self.select_all(True)), button("Bỏ chọn", lambda: self.select_all(False)),
             button("Xuất dữ liệu", self.export_accounts), button("Gỡ khóa cũ", self.unlock_old_leases)))
@@ -427,8 +584,18 @@ class MainWindow(QMainWindow):
         self.group_toggle = button("Danh mục", self.toggle_groups)
         self.group_toggle.setCheckable(True)
         self.group_toggle.setChecked(self.settings["groups_panel"])
+        self.chips = {}
+        chip_row = QHBoxLayout()
+        for key, title in (("", "Tất cả"), ("ok", "Sẵn sàng"), ("info", "Đang chạy"), ("warn", "Chờ"), ("bad", "Lỗi")):
+            chip = button(title, lambda checked=False, k=key: self.set_status_filter(k), "chip", "Lọc theo trạng thái: " + title)
+            chip.setCheckable(True)
+            chip.setChecked(not key)
+            self.chips[key] = chip
+            chip_row.addWidget(chip)
+        chip_row.addStretch()
         layout.addLayout(self.row(self.search, self.filter_button, button("Bỏ lọc", self.clear_filters),
                                   self.sort_box, columns, self.group_toggle))
+        layout.addLayout(chip_row)
         self.search.textChanged.connect(self.model.apply_filter)
         self.table = QTableView()
         self.table.setModel(self.model)
@@ -443,6 +610,8 @@ class MainWindow(QMainWindow):
             self.table.setColumnWidth(i, width)
         self.table.doubleClicked.connect(lambda _: self.account_details())
         self.table.setItemDelegateForColumn(14, ProfileButtonDelegate(self))
+        self.table.setItemDelegateForColumn(11, StatusDelegate(self))
+        self.table.setItemDelegateForColumn(1, AvatarDelegate(self))
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.account_menu)
         # The per-row open/close action stays visible even when wide data columns scroll.
@@ -497,9 +666,20 @@ class MainWindow(QMainWindow):
         self.model.modelReset.connect(self.update_selection_count)
         self.table.selectionModel().selectionChanged.connect(self.update_selection_count)
         self.update_selection_count()
-        layout.addLayout(self.row(self.run_mode, self.run_button, self.pause_button, self.stop_button,
-            button("Xếp lại cửa sổ", lambda: self.arrange_profiles(True))))
+        bar = QFrame()
+        bar.setProperty("role", "actionbar")
+        bar_layout = self.row(self.run_mode, self.run_button, self.pause_button, self.stop_button,
+            button("Xếp lại cửa sổ", lambda: self.arrange_profiles(True)))
+        bar_layout.setContentsMargins(12, 8, 12, 8)
+        bar.setLayout(bar_layout)
+        layout.addWidget(bar)
         layout.addWidget(label("Chọn tất cả áp dụng cho mọi trang đã lọc. Chuột phải → Chạy ngay để chạy cùng một tác vụ cho nhóm đã chọn.", "subtitle"))
+
+    def set_status_filter(self, kind):
+        self.model.status_filter = kind
+        for key, chip in self.chips.items():
+            chip.setChecked(key == kind)
+        self.model.apply_filter()
 
     def sort_accounts(self):
         self.model.sort_mode = self.settings["sort_accounts"] = self.sort_box.currentData()
@@ -667,6 +847,9 @@ class MainWindow(QMainWindow):
     def clear_filters(self):
         self.model.filters = {}
         self.search.clear()
+        self.model.status_filter = ""
+        for key, chip in self.chips.items():
+            chip.setChecked(not key)
         self.model.apply_filter("")
 
     def edit_filters(self):
@@ -718,7 +901,8 @@ class MainWindow(QMainWindow):
             widget.setRange(minimum, maximum)
             widget.setValue(value)
         elif kind == "check":
-            widget = QCheckBox("Bật")
+            widget = ToggleSwitch("Bật")
+            widget.setProperty("theme", self.settings["theme"])
             widget.setChecked(value)
         elif kind == "text":
             widget = QPlainTextEdit(value)
@@ -733,24 +917,101 @@ class MainWindow(QMainWindow):
             if kind == "password":
                 widget.setEchoMode(QLineEdit.Password)
         self.inputs[key] = (kind, widget)
+        for signal in ("valueChanged", "toggled", "textChanged", "currentIndexChanged"):
+            if hasattr(widget, signal):
+                getattr(widget, signal).connect(self.mark_dirty)
         return widget
+
+    def mark_dirty(self, *args):
+        if getattr(self, "loading_settings", False):
+            return
+        for dirty in self.dirty_labels:
+            dirty.setText("⚠ Có thay đổi chưa lưu")
+
+    def slider_input(self, key, minimum, maximum):
+        """Spin box plus slider kept in sync; the spin box stays the stored input."""
+        spin = self.input(key, "spin", minimum=minimum, maximum=maximum)
+        slider = QSlider(Qt.Horizontal)
+        slider.setRange(minimum, maximum)
+        slider.setValue(spin.value())
+        slider.valueChanged.connect(spin.setValue)
+        spin.valueChanged.connect(slider.setValue)
+        holder = QWidget()
+        holder.setStyleSheet("background: transparent;")
+        row = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(slider, 1)
+        row.addWidget(spin)
+        return holder
+
+    def save_bar(self, *extra):
+        bar = QFrame()
+        bar.setProperty("role", "actionbar")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(14, 8, 14, 8)
+        dirty = label("", "subtitle")
+        dirty.setProperty("tone", "warn")
+        self.dirty_labels.append(dirty)
+        row.addWidget(dirty, 1)
+        for widget in extra:
+            row.addWidget(widget)
+        row.addWidget(button("Lưu cấu hình", self.save_settings, "primary"))
+        return bar
 
     def workflow_page(self, layout):
         layout.addWidget(label("Mỗi profile chạy lần lượt: đăng nhập, xem và tương tác, đăng bài, cập nhật thông tin.", "subtitle"))
-        group, form = self.form_group("Xem và tương tác")
-        for title, key, kind, low, high in [
-            ("Số video tối thiểu", "watch_min", "spin", 1, 100), ("Số video tối đa", "watch_max", "spin", 1, 100),
-            ("Thời gian xem tối thiểu (giây)", "watch_seconds_min", "spin", 1, 600),
-            ("Thời gian xem tối đa (giây)", "watch_seconds_max", "spin", 1, 600),
-            ("Thả tim", "like_enabled", "check", 0, 0), ("Tỷ lệ tim (%)", "like_percent", "spin", 0, 100),
-            ("Bình luận", "comment_enabled", "check", 0, 0), ("Tỷ lệ bình luận (%)", "comment_percent", "spin", 0, 100),
-            ("Bình luận tối đa mỗi lượt", "comment_max", "spin", 0, 100)]:
-            form.addRow(title, self.input(key, kind, minimum=low, maximum=high))
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        left = QVBoxLayout()
+        left.setSpacing(14)
+        group, form = self.form_group("Xem video")
+        for title, key, low, high in [("Số video tối thiểu", "watch_min", 1, 100), ("Số video tối đa", "watch_max", 1, 100),
+                                      ("Thời gian xem tối thiểu (giây)", "watch_seconds_min", 1, 600),
+                                      ("Thời gian xem tối đa (giây)", "watch_seconds_max", 1, 600)]:
+            form.addRow(title, self.slider_input(key, low, high))
+        left.addWidget(group)
+        group, form = self.form_group("Thả tim")
+        form.addRow("Thả tim", self.input("like_enabled", "check"))
+        form.addRow("Tỷ lệ tim (%)", self.slider_input("like_percent", 0, 100))
+        left.addWidget(group)
+        group, form = self.form_group("Bình luận")
+        form.addRow("Bình luận", self.input("comment_enabled", "check"))
+        form.addRow("Tỷ lệ bình luận (%)", self.slider_input("comment_percent", 0, 100))
+        form.addRow("Bình luận tối đa mỗi lượt", self.input("comment_max", "spin", minimum=0, maximum=100))
         form.addRow("Mẫu bình luận (mỗi dòng một câu)", self.input("comments", "text"))
-        layout.addWidget(group)
+        left.addWidget(group)
+        body.addLayout(left, 1)
+        side = QFrame()
+        side.setProperty("role", "card")
+        side.setFixedWidth(300)
+        side_layout = QVBoxLayout(side)
+        side_layout.setContentsMargins(16, 14, 16, 14)
+        side_layout.setSpacing(10)
+        side_layout.addWidget(label("Thứ tự chạy mỗi profile", "section"))
+        self.step_labels = []
+        for number, (title, hint) in enumerate([("Mở profile & proxy", "Gọi link xoay, chờ 5–10 giây"),
+                ("Đăng nhập", "Email và mật khẩu đã lưu"), ("Xem & tương tác", ""),
+                ("Đăng bài", "Lấy nội dung từ thư mục đăng"), ("Cập nhật thông tin", "Follower, following, tim")], 1):
+            side_layout.addWidget(label(f"{number}. {title}", "section"))
+            hint_label = label(hint, "subtitle")
+            side_layout.addWidget(hint_label)
+            self.step_labels.append(hint_label)
+        side_layout.addStretch()
+        body.addWidget(side)
+        layout.addLayout(body)
+        for key in ("watch_min", "watch_max", "like_percent", "comment_percent", "like_enabled", "comment_enabled"):
+            widget = self.inputs[key][1]
+            getattr(widget, "valueChanged", getattr(widget, "toggled", None)).connect(self.update_steps)
+        self.update_steps()
         layout.addWidget(label("Proxy cùng IP:Port chạy lần lượt. Trước mỗi lượt đăng/tương tác: gọi link xoay, chờ ngẫu nhiên 5–10 giây rồi mở profile.", "subtitle"))
-        layout.addWidget(button("Lưu cấu hình", self.save_settings, "primary"), alignment=Qt.AlignLeft)
+        layout.addWidget(self.save_bar())
         layout.addStretch()
+
+    def update_steps(self, *args):
+        value = lambda key: self.inputs[key][1]
+        like = f"tim {value('like_percent').value()}%" if value("like_enabled").isChecked() else "tắt tim"
+        comment = f"bình luận {value('comment_percent').value()}%" if value("comment_enabled").isChecked() else "tắt bình luận"
+        self.step_labels[2].setText(f"{value('watch_min').value()}–{value('watch_max').value()} video · {like} · {comment}")
 
     def browse_field(self, key, file=False):
         holder = QWidget()
@@ -779,7 +1040,7 @@ class MainWindow(QMainWindow):
         form.addRow("Hashtag", self.input("hashtags"))
         layout.addWidget(group)
         layout.addWidget(label("Biến trong mẫu: {id}, {username}, {filename}. Caption thủ công được giữ nguyên, chỉ nối thêm hashtag anh nhập.", "subtitle"))
-        layout.addLayout(self.row(button("Lưu cấu hình", self.save_settings, "primary"), button("Xem trước caption", self.preview_caption)))
+        layout.addWidget(self.save_bar(button("Xem trước caption", self.preview_caption)))
         layout.addStretch()
 
     def profiles_page(self, layout):
@@ -855,25 +1116,27 @@ class MainWindow(QMainWindow):
         form.addRow("Thời gian chờ OTP (giây)", self.input("otp_timeout", "spin", minimum=30, maximum=600))
         form.addRow("Giao diện", self.input("theme", "combo", [("Tối", "dark"), ("Sáng", "light")]))
         layout.addWidget(group)
-        layout.addWidget(label("Hotmail dùng API POST /api/hotmail/[apikey]. Nhập id|hotmail|mkhotmail|mk. Mail phải được admin nạp sẵn trên 1mailapi.com/mail.", "subtitle"))
+        layout.addWidget(label("1MailAPI áp dụng cho @1mailapi.com, @hncmail.com, @hncmail.shop và Hotmail (POST /api/hotmail/[apikey], nhập id|hotmail|mkhotmail|mk). Các domain còn lại tự dùng Mail.tm (nhập id|mail|mkmail|mk, không cần API key).", "subtitle"))
         layout.addWidget(label("Mật khẩu, API key và proxy được mã hóa. Khóa dùng Windows DPAPI khi khả dụng; nếu hệ thống không hỗ trợ thì bảo vệ bằng quyền truy cập Windows riêng.", "subtitle"))
-        layout.addLayout(self.row(button("Lưu cài đặt", self.save_settings, "primary"), button("Kiểm tra kết nối GPM", self.check_gpm)))
+        layout.addWidget(self.save_bar(button("Kiểm tra kết nối GPM", self.check_gpm)))
         layout.addStretch()
 
     def check_mail(self):
         try:
-            from .mail import mail_provider
+            from .mail import account_provider, mail_provider
             settings = self.collect_settings()
-            if not settings.get("mail_api_key", "").strip():
-                raise AppError("Chưa có API key trên máy này. Nhập API key 1Mail rồi bấm Lưu cài đặt.")
             accounts = self.selected(required=False)
             if len(accounts) != 1:
                 raise AppError("Chọn một tài khoản ở trang Tài khoản rồi bấm Kiểm tra mail.")
+            provider_name = account_provider(accounts[0])
+            if provider_name in ("webmail", "hotmail") and not settings.get("mail_api_key", "").strip():
+                raise AppError("Chưa có API key trên máy này. Nhập API key 1Mail rồi bấm Lưu cài đặt.")
+            labels = {"mailtm": "Mail.tm", "hotmail": "Hotmail (1MailAPI)", "webmail": "Webmail (1MailAPI)"}
             def check():
                 mail_provider(accounts[0], settings).baseline()
-                return True
-            self.async_task(check, lambda _: QMessageBox.information(self, "Kiểm tra mail",
-                "Đã đọc được hộp thư bằng API key này. Có thể đăng nhập để lấy OTP mới."))
+                return labels.get(provider_name, provider_name)
+            self.async_task(check, lambda name: QMessageBox.information(self, "Kiểm tra mail",
+                f"Đã đọc được hộp thư qua {name}. Có thể đăng nhập để lấy OTP mới."))
         except AppError as exc:
             self.error(str(exc))
 
@@ -902,6 +1165,12 @@ class MainWindow(QMainWindow):
         try:
             self.settings = self.collect_settings()
             self.store.save_settings(self.settings)
+            for dirty in self.dirty_labels:
+                dirty.setText("")
+            for kind, widget in self.inputs.values():
+                if kind == "check":
+                    widget.setProperty("theme", self.settings["theme"])
+                    widget.update()
             self.apply_theme()
             if not quiet:
                 self.statusBar().showMessage("Đã lưu cài đặt. Mở lại app vẫn giữ cấu hình.")
@@ -937,6 +1206,9 @@ class MainWindow(QMainWindow):
         self.model.busy_profiles = {r["resource"][8:] for r in leases if r["resource"].startswith("profile:") and r["owner"] in running}
         self.model.refresh(rows)
         self.summary.setText(f"{len(rows)} tài khoản  |  {self.settings['threads']} luồng tối đa  |  {len({r['owner'] for r in leases})} phiên đang giữ profile/proxy")
+        kinds = Counter(status_kind(r, self.model.busy_profiles) for r in rows)
+        for key, value in (("total", len(rows)), ("ok", kinds["ok"]), ("info", kinds["info"]), ("bad", kinds["bad"])):
+            self.stat_values[key].setText(str(value))
         self.update_loading_ui()
         if hasattr(self, "proxy_list"):
             self.proxy_list.setPlainText("\n".join(f"{p.display_name}  |  {'Có link xoay' if p.rotate_url else 'Chưa có link xoay'}" for p in self.store.proxies()))
@@ -1032,7 +1304,7 @@ class MainWindow(QMainWindow):
         dialog.setWindowTitle("Nhập tài khoản")
         dialog.resize(730, 430)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(label("Mỗi dòng: id|mail|mk hoặc id|hotmail|mkhotmail|mk\nApp đăng nhập bằng trường email thứ hai, không dùng ID.", "subtitle"))
+        layout.addWidget(label("Mỗi dòng: id|mail|mk (1MailAPI) hoặc id|mail|mkmail|mk (Hotmail / Mail.tm)\n1MailAPI dùng cho @1mailapi.com, @hncmail.com, @hncmail.shop và Hotmail; các domain còn lại tự dùng Mail.tm.", "subtitle"))
         text = QPlainTextEdit()
         layout.addWidget(text)
         actions = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -1359,10 +1631,13 @@ class MainWindow(QMainWindow):
             accounts = self.selected()
             if len(accounts) != 1:
                 raise AppError("Chọn một tài khoản để xem chi tiết.")
+            from .mail import account_provider
             a = accounts[0]
             spec = parse_proxy(a["proxy"], allow_empty=True)
+            provider_labels = {"mailtm": "Mail.tm", "hotmail": "Hotmail (1MailAPI)", "webmail": "Webmail (1MailAPI)"}
             QMessageBox.information(self, "Thông tin tài khoản", "\n".join([
                 "ID nhập: " + a["account_id"], "Email đăng nhập: " + a["email"],
+                "Nguồn mail: " + provider_labels.get(account_provider(a), a.get("provider", "")),
                 "Profile: " + (a["profile_name"] or "Chưa gắn"), "Proxy: " + (spec.display_name if spec.raw else "Chưa gán"),
                 "Link xoay: " + ("Đã lưu riêng trong app" if spec.rotate_url else "Chưa có"),
                 "Đăng nhập: " + ("Đã đăng nhập" if has_tiktok_id(a) else "Chưa có TikTok ID"),
