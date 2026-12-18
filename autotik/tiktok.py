@@ -144,6 +144,18 @@ def finish_upload(page, control, report, progress, save_progress):
     return reference_finish(page, control, report, progress, save_progress)
 
 
+def creation_date(value):
+    try:
+        timestamp = int(value)
+        if timestamp >= 10**12:
+            timestamp /= 1000
+        if 0 < timestamp <= time.time():
+            return datetime.fromtimestamp(timestamp).strftime("%d/%m/%Y")
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
+    return ""
+
+
 def account_info(page, control):
     if not re.search(r"tiktok\.com/@([^/?]+)", page.url):
         page.goto("https://www.tiktok.com/profile", wait_until="domcontentloaded", timeout=45000)
@@ -166,6 +178,9 @@ def account_info(page, control):
             detail = data.get("__DEFAULT_SCOPE__", {}).get("webapp.user-detail", {}).get("userInfo", {})
             user, stats = detail.get("user", {}), detail.get("stats", {})
             if user.get("uniqueId", "").lower() == username.lower():
+                created = creation_date(user.get("createTime") or user.get("create_time"))
+                if created:
+                    result["created_date"] = created
                 result.update(user_id=str(user.get("id", "")), name=user.get("nickname", ""),
                               avatar=user.get("avatarThumb") or user.get("avatarMedium", ""))
                 for field, source in (("followers", "followerCount"), ("following", "followingCount"), ("likes", "heartCount")):

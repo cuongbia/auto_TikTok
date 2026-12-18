@@ -418,6 +418,9 @@ class Engine:
                 self.control.boundary()
                 try:
                     info = tiktok.account_info(page, self.control)
+                    previous = account.get("info", {})
+                    if previous.get("created_date") and previous.get("username") == info.get("username"):
+                        info.setdefault("created_date", previous["created_date"])
                     self.store.update(key, info=info)
                     completed("info")
                 except AppError as exc:

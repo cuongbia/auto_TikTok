@@ -349,12 +349,12 @@ class AccountUITests(unittest.TestCase):
         self.store.update(b["key"], info={"followers": 500, "likes": 220}, proxy="gateway.example:80")
         w.refresh()
         self.assertEqual(w.model.index(0, 11).data(), "Đã đăng nhập")
-        self.assertEqual(len(w.columns_menu.actions()), 14)
+        self.assertEqual(len(w.columns_menu.actions()), 16)
         w.columns_menu.actions()[0].trigger()
         self.assertTrue(w.table.isColumnHidden(1))
         self.assertEqual(self.store.settings()["hidden_columns"], [1])
         self.assertNotIn("Thư mục riêng", [b.text() for b in w.findChildren(QPushButton)])
-        w.model.filters = {"followers_min": 1000, "likes_max": 8000}
+        w.model.filters = {"likes_min": 1000, "likes_max": 8000}
         w.model.apply_filter()
         self.assertEqual([r["key"] for r in w.model.rows], [a["key"]])
         w.model.filters = {"no_proxy": True, "no_login": True}
@@ -362,6 +362,52 @@ class AccountUITests(unittest.TestCase):
         self.assertEqual([r["key"] for r in w.model.rows], [c["key"]])
         w.clear_filters()
         self.assertEqual(w.model.rowCount(), 3)
+
+    def test_groups_visibility_assignment_and_deletion(self):
+        w = self.window
+        rows = self.store.accounts()
+        w.model.checked.update(a["key"] for a in rows[:2])
+        menu = self.menu(0)
+        submenu = next(a.menu() for a in menu.actions() if a.text().startswith("Gom nhóm"))
+        with patch("autotik.ui.QInputDialog.getText", return_value=("Lô A", True)):
+            submenu.actions()[0].trigger()
+        gid = next(iter(self.store.groups()))
+        self.assertEqual([a["group_id"] for a in self.store.accounts()], [gid, gid, None])
+        self.assertEqual(w.model.index(0, 17).data(), "Lô A")
+        w.group_list.item(1).setCheckState(Qt.Unchecked)
+        self.assertEqual(w.model.rowCount(), 1)
+        self.assertEqual(self.store.settings()["hidden_groups"], [gid])
+        self.assertFalse(w.model.checked)
+        w.show_groups(True)
+        w.model.checked.add(rows[2]["key"])
+        menu = self.menu(2)
+        submenu = next(a.menu() for a in menu.actions() if a.text().startswith("Gom nhóm"))
+        submenu.actions()[-1].trigger()
+        self.assertTrue(all(a["group_id"] == gid for a in self.store.accounts()))
+        w.group_list.setCurrentRow(1)
+        with patch("autotik.ui.QInputDialog.getText", return_value=("Lô B", True)):
+            w.edit_group(gid)
+        self.assertEqual(self.store.groups()[gid], "Lô B")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            w.remove_group()
+        self.assertEqual(self.store.groups(), {})
+        self.assertEqual([a["group_id"] for a in self.store.accounts()], [None]*3)
+
+    def test_groups_sort_numeric_before_paging_and_date(self):
+        w = self.window
+        a, b, c = self.store.accounts()
+        self.store.update(a["key"], info={"followers": "1.5K", "likes": 0, "created_date": "15/06/2021"})
+        self.store.update(b["key"], info={"followers": "900", "likes": "2M"})
+        w.refresh()
+        self.assertEqual(w.model.index(0, 16).data(), "15/06/2021")
+        self.assertEqual(w.model.index(1, 16).data(), "—")
+        w.model.page_size = 1
+        for i, first in enumerate((a,b,b,a), 1):
+            w.sort_box.setCurrentIndex(i)
+            self.assertEqual(w.model.rows[0]["key"], first["key"])
+            w.change_page(2)
+            self.assertEqual(w.model.rows[0]["key"], c["key"])
+        self.assertEqual(self.store.settings()["sort_accounts"], "likes:asc")
 
     def test_batch_daily_confirmations_and_filters(self):
         w = self.window

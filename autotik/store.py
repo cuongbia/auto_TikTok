@@ -25,6 +25,8 @@ class Store:
             PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS schema_migrations(name TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS account_groups(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE);
             CREATE TABLE IF NOT EXISTS accounts(
                 key TEXT PRIMARY KEY, account_id TEXT NOT NULL, email TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 secret TEXT NOT NULL, profile_id TEXT NOT NULL DEFAULT '', profile_name TEXT NOT NULL DEFAULT '',
@@ -64,6 +66,8 @@ class Store:
         for name, declaration in (("run_id", "TEXT DEFAULT ''"), ("checkpoint", "TEXT DEFAULT ''")):
             if name not in columns:
                 self.db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {declaration}')
+        if "group_id" not in {r[1] for r in self.db.execute('PRAGMA table_info(accounts)')}:
+            self.db.execute("ALTER TABLE accounts ADD COLUMN group_id INTEGER REFERENCES account_groups(id) ON DELETE SET NULL")
         if "workflow" not in {r[1] for r in self.db.execute('PRAGMA table_info(accounts)')}:
             self.db.execute("ALTER TABLE accounts ADD COLUMN workflow TEXT DEFAULT 'full'")
         if "opened" not in {r[1] for r in self.db.execute('PRAGMA table_info(sessions)')}:
@@ -177,6 +181,33 @@ class Store:
                 self.db.execute("""INSERT INTO accounts(key,account_id,email,secret) VALUES(?,?,?,?)
                     ON CONFLICT(email) DO UPDATE SET account_id=excluded.account_id,secret=excluded.secret""",
                     (uuid.uuid4().hex, c.account_id, c.email, secret))
+
+    def groups(self):
+        with self.guard:
+            return {r["id"]: r["name"] for r in self.db.execute("SELECT * FROM account_groups ORDER BY name COLLATE NOCASE")}
+
+    def save_group(self, name, group_id=None):
+        name = name.strip()
+        if not name or len(name) > 80 or name.casefold() == "chưa phân nhóm":
+            raise AppError("Nhập tên nhóm từ 1 đến 80 ký tự, khác tên Chưa phân nhóm.")
+        with self.guard, self.db:
+            if any(n.casefold() == name.casefold() and i != group_id for i, n in self.groups().items()):
+                raise AppError("Tên nhóm đã tồn tại.")
+            if group_id is None:
+                return self.db.execute("INSERT INTO account_groups(name) VALUES(?)", (name,)).lastrowid
+            self.db.execute("UPDATE account_groups SET name=? WHERE id=?", (name, group_id))
+            return group_id
+
+    def delete_group(self, group_id):
+        with self.guard, self.db:
+            self.db.execute("DELETE FROM account_groups WHERE id=?", (group_id,))
+
+    def assign_group(self, keys, group_id):
+        with self.guard, self.db:
+            if group_id and group_id not in self.groups():
+                raise AppError("Nhóm đã bị xóa.")
+            self.db.executemany("UPDATE accounts SET group_id=? WHERE key=?",
+                                [(group_id or None, key) for key in keys])
 
     def accounts(self):
         with self.guard:

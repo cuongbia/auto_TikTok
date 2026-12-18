@@ -266,6 +266,37 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("JSON.parse(sessionStorage.getItem('credentials'))"), ["x@hotmail.com", "tikpass"])
         self.assertEqual(self.page.evaluate("sessionStorage.getItem('otp')"), "000123")
 
+    def test_manual_confirmation_wait_then_profile_identity(self):
+        self.login_html = """<input name=username><input type=password>
+        <button type=submit onclick="document.body.innerHTML='&lt;input name=code&gt;'">Log in</button>"""
+        reports = []
+        def report(text):
+            reports.append(text)
+            if "120 giây" in text:
+                # Simulate the signed-in response after the user completes verification.
+                self.page.set_content('<a data-e2e="nav-profile" href="/@fixture_user">Profile</a>')
+        with patch("autotik.tiktok.mail_provider") as provider:
+            provider.return_value.baseline.return_value = set()
+            provider.return_value.wait_code.return_value = "000000"
+            account = dict(parse_account("id|fixture@example.com|pass").__dict__)
+            result = tiktok.login(self.page, account, dict(DEFAULT_SETTINGS, mail_api_key="fixture"), self.control, report)
+        self.assertEqual(result["username"], "fixture_user")
+        self.assertTrue(any("120 giây" in message for message in reports))
+
+    def test_creation_date_only_from_matching_profile(self):
+        from autotik.tiktok import creation_date
+        self.assertEqual(creation_date(1623758400000), creation_date(1623758400))
+        self.assertEqual(creation_date(0), "")
+        self.assertEqual(creation_date("unknown"), "")
+        self.page.goto("https://www.tiktok.com/@fixture_user")
+        html = """<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">
+        {"__DEFAULT_SCOPE__":{"webapp.user-detail":{"userInfo":{"user":{
+        "uniqueId":"fixture_user","createTime":1623758400}}}}}</script>"""
+        self.page.set_content(html)
+        self.assertEqual(tiktok.account_info(self.page, self.control)["created_date"], "15/06/2021")
+        self.page.set_content(html.replace("fixture_user", "other_user"))
+        self.assertNotIn("created_date", tiktok.account_info(self.page, self.control))
+
     def test_existing_session_never_requests_mail(self):
         self.context.unroute("**/*")
         self.context.route("**/*", lambda route: route.fulfill(body="<a data-e2e='nav-profile'>Profile</a>", content_type="text/html"))

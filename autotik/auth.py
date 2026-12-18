@@ -2,6 +2,7 @@
 import random
 import re
 from urllib.parse import urlsplit
+from playwright.sync_api import TimeoutError as BrowserTimeout
 from . import tiktok as web
 from .models import NeedsManual, AppError
 
@@ -173,11 +174,15 @@ def login(page, account, settings, control, report, provider_factory):
         selectors.append("button[type='submit']")
     confirm = web.wait_for(page, lambda: next((b for s in selectors for b in page.locator(s).all()
                                              if b.is_visible() and b.is_enabled()), None), control, 10)
-    if not confirm:
-        raise NeedsManual("Đã nhập OTP nhưng chưa có nút Tiếp/Next sẵn sàng; giữ profile.")
-    report("[80%] Xác nhận OTP bằng Tiếp/Next")
-    control.check()
-    confirm.click()
-    if not web.wait_for(page, lambda: authenticated(page), control, 30):
-        raise NeedsManual("Chưa xác nhận đăng nhập sau OTP; giữ profile để kiểm tra.")
+    if confirm:
+        report("[80%] Xác nhận OTP bằng Tiếp/Next")
+        control.check()
+        try:
+            confirm.click()
+        except BrowserTimeout:
+            confirm = None
+    if not confirm or not web.wait_for(page, lambda: authenticated(page), control, 30):
+        report("[80%] Cần thao tác thủ công. Bấm Tiếp trong Chrome để hoàn tất xác minh trong 120 giây.")
+        if not web.wait_for(page, lambda: authenticated(page), control, 120):
+            raise NeedsManual("Hết thời gian chờ xác nhận thủ công. Chưa lấy được TikTok ID.")
     return profile_identity(page, control, report, settle=True)

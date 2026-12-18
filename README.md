@@ -58,6 +58,9 @@ Chuột phải trên một dòng hoặc nhóm được chọn để:
 - Xóa tài khoản và profile sau một xác nhận Có/Không. Dòng biến mất ngay, kể cả “Cần khôi phục”. App tự dọn profile tương ứng trên GPM; khi GPM chưa sẵn sàng, yêu cầu được lưu và tự tiếp tục ở nền sau khi kết nối lại hoặc mở app lại. Không yêu cầu khôi phục liên kết trước khi xóa.
 - Chuột phải → **Chạy ngay** → chọn tác vụ. App lưu và chạy cùng tác vụ cho tất cả tài khoản đã tích. Nếu không có ô nào được tích, app dùng nhóm dòng đang chọn khi bấm chuột phải trong nhóm.
 - **Chọn tất cả** chọn mọi trang của kết quả lọc. **Chọn trang này** thêm trang hiện tại. **Bỏ chọn** bỏ toàn bộ dấu tích, kể cả dòng ẩn. App lưu số dòng mỗi trang và các cột hiển thị.
+- **Danh mục** mở hoặc thu gọn bảng nhóm. Tích nhóm muốn xem. Bỏ tích một nhóm cũng bỏ chọn các tài khoản trong nhóm đó. Chọn tài khoản → chuột phải → **Gom nhóm** để chuyển sang nhóm có sẵn hoặc nhóm mới. Mỗi tài khoản thuộc tối đa một nhóm. Xóa nhóm trả tài khoản về **Chưa phân nhóm**.
+- **Sắp xếp** áp dụng cho mọi trang theo Follower hoặc Tim. Số liệu chưa biết nằm cuối. Cột **Ngày tạo TK** dùng ngày TikTok cung cấp khi lấy thông tin, hiển thị theo ngày/tháng/năm trên máy. Dấu gạch ngang nghĩa là chưa có dữ liệu.
+- Nếu xác minh chưa hoàn tất sau khi nhập mã, app hiển thị yêu cầu thao tác thủ công. Anh có 120 giây để bấm **Tiếp** trong Chrome. Sau khi nhận diện phiên đăng nhập, app tiếp tục lấy TikTok ID.
 - Bộ lọc đăng nhập dựa trên TikTok ID đã lấy được. Phiên thực tế có thể hết hạn. Bộ lọc video và cột **Video hôm nay** dùng các lượt đăng đã xác nhận trong app theo ngày trên máy. Dữ liệu cũ dùng thời gian giữ chỗ vì chưa lưu giờ xác nhận.
 - Mở profile, lấy thông tin hoặc đăng nhập tự động.
 

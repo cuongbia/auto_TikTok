@@ -1,4 +1,5 @@
 from pathlib import Path
+from collections import Counter
 import csv
 import json
 import re
@@ -16,7 +17,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QFrame, QHBox
     QFormLayout, QLabel, QPushButton, QStackedWidget, QTableView, QAbstractItemView, QHeaderView,
     QLineEdit, QPlainTextEdit, QSpinBox, QComboBox, QCheckBox, QFileDialog, QMessageBox, QDialog,
     QDialogButtonBox, QGroupBox, QScrollArea, QInputDialog, QSplitter, QMenu, QStyledItemDelegate,
-    QStyleOptionButton, QStyle, QTableWidget, QTableWidgetItem)
+    QStyleOptionButton, QStyle, QTableWidget, QTableWidgetItem, QListWidget, QListWidgetItem)
 from concurrent.futures import ThreadPoolExecutor
 
 from .engine import Engine, resources_for
@@ -145,7 +146,7 @@ def has_tiktok_id(row):
 class AccountModel(QAbstractTableModel):
     HEADERS = ["Chọn", "Avatar", "Profile", "ID nhập", "Email đăng nhập", "TikTok ID", "ID số",
                "Follower", "Following", "Tổng tim", "Proxy", "Trạng thái", "Cập nhật", "Quy trình", "Mở/Đóng",
-               "Video hôm nay"]
+               "Video hôm nay", "Ngày tạo TK", "Nhóm"]
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -158,6 +159,9 @@ class AccountModel(QAbstractTableModel):
         self.page = self.page_size = 0
         self.pages = 1
         self.filters = {}
+        self.sort_mode = ""
+        self.groups = {}
+        self.hidden_groups = set()
         self.open_profiles = set()
         self.busy_profiles = set()
 
@@ -165,6 +169,7 @@ class AccountModel(QAbstractTableModel):
         self.all_rows = rows
         existing = {r["key"] for r in rows}
         self.checked.intersection_update(existing)
+        self.checked.difference_update(r["key"] for r in rows if (r.get("group_id") or 0) in self.hidden_groups)
         self.apply_filter()
         for row in rows:
             url = row["info"].get("avatar")
@@ -186,6 +191,8 @@ class AccountModel(QAbstractTableModel):
 
     def matches(self, row):
         f = self.filters
+        if (row.get("group_id") or 0) in self.hidden_groups:
+            return False
         if f.get("no_proxy") and row["proxy"]:
             return False
         if f.get("no_login") and has_tiktok_id(row):
@@ -194,12 +201,11 @@ class AccountModel(QAbstractTableModel):
             return False
         if f.get("no_today") and row.get("videos_today", 0):
             return False
-        for field in ("followers", "likes"):
-            low, high = f.get(field + "_min"), f.get(field + "_max")
-            if low is not None or high is not None:
-                value = counter_value(row["info"].get(field))
-                if value is None or (low is not None and value < low) or (high is not None and value > high):
-                    return False
+        low, high = f.get("likes_min"), f.get("likes_max")
+        if low is not None or high is not None:
+            value = counter_value(row["info"].get("likes"))
+            if value is None or (low is not None and value < low) or (high is not None and value > high):
+                return False
         return not self.query or self.query in " ".join(str(row.get(k, "")) for k in
             ("account_id", "email", "profile_name", "status")).lower() or self.query in str(row["info"].get("username", "")).lower()
 
@@ -209,6 +215,12 @@ class AccountModel(QAbstractTableModel):
             self.page = 0
         self.beginResetModel()
         self.filtered = [r for r in self.all_rows if self.matches(r)]
+        if self.sort_mode:
+            field, direction = self.sort_mode.split(":")
+            def order(row):
+                value = counter_value(row["info"].get(field))
+                return value is None, (value or 0) * (-1 if direction == "desc" else 1)
+            self.filtered.sort(key=order)
         size = self.page_size or max(1, len(self.filtered))
         self.pages = max(1, (len(self.filtered) + size - 1) // size)
         self.page = max(0, min(self.page, self.pages - 1))
@@ -270,7 +282,8 @@ class AccountModel(QAbstractTableModel):
                   info.get("updated", "--"),
                   WORKFLOWS.get(row.get("workflow"), WORKFLOWS["full"]),
                   ("Cần khôi phục" if row.get("creation_pending") or "chưa được xác nhận" in row["status"] else "Chưa tạo") if not row["profile_id"] else "Đang chạy" if row["profile_id"] in self.busy_profiles
-                  else "Đóng" if row["profile_id"] in self.open_profiles else "Mở", row.get("videos_today", 0)]
+                  else "Đóng" if row["profile_id"] in self.open_profiles else "Mở", row.get("videos_today", 0),
+                  info.get("created_date") or "—", self.groups.get(row.get("group_id"), "Chưa phân nhóm")]
         return str(values[col])
 
 
@@ -401,8 +414,21 @@ class MainWindow(QMainWindow):
         columns = QPushButton("Cột hiển thị")
         self.columns_menu = QMenu(columns)
         columns.setMenu(self.columns_menu)
-        layout.addLayout(self.row(self.search, self.filter_button, button("Bỏ lọc", self.clear_filters), columns))
         self.model = AccountModel(self)
+        self.model.hidden_groups = set(self.settings["hidden_groups"])
+        self.sort_box = QComboBox()
+        self.sort_box.addItem("Sắp xếp mặc định", "")
+        for field, title in (("followers", "Follower"), ("likes", "Tim")):
+            self.sort_box.addItem(title + " cao → thấp", field + ":desc")
+            self.sort_box.addItem(title + " thấp → cao", field + ":asc")
+        self.sort_box.setCurrentIndex(max(0, self.sort_box.findData(self.settings["sort_accounts"])))
+        self.model.sort_mode = self.sort_box.currentData()
+        self.sort_box.currentIndexChanged.connect(self.sort_accounts)
+        self.group_toggle = button("Danh mục", self.toggle_groups)
+        self.group_toggle.setCheckable(True)
+        self.group_toggle.setChecked(self.settings["groups_panel"])
+        layout.addLayout(self.row(self.search, self.filter_button, button("Bỏ lọc", self.clear_filters),
+                                  self.sort_box, columns, self.group_toggle))
         self.search.textChanged.connect(self.model.apply_filter)
         self.table = QTableView()
         self.table.setModel(self.model)
@@ -422,13 +448,23 @@ class MainWindow(QMainWindow):
         # The per-row open/close action stays visible even when wide data columns scroll.
         self.table.horizontalHeader().moveSection(14, 2)
         self.table.horizontalHeader().moveSection(15, 4)
-        for col in [*range(1, 14), 15]:
+        self.table.setColumnWidth(16, 125)
+        self.table.setColumnWidth(17, 150)
+        self.table.horizontalHeader().moveSection(16, 7)
+        for col in [*range(1, 14), 15, 16, 17]:
             action = self.columns_menu.addAction(self.model.HEADERS[col])
             action.setCheckable(True)
             action.setChecked(col not in self.settings["hidden_columns"])
             self.table.setColumnHidden(col, not action.isChecked())
             action.toggled.connect(lambda visible, c=col: self.toggle_column(c, visible))
-        layout.addWidget(self.table, 1)
+        splitter = QSplitter(Qt.Horizontal)
+        self.group_panel = self.build_groups()
+        splitter.addWidget(self.group_panel)
+        splitter.addWidget(self.table)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([225, 1000])
+        self.group_panel.setVisible(self.group_toggle.isChecked())
+        layout.addWidget(splitter, 1)
         self.page_size = QComboBox()
         for size in (10, 20, 30, 50, 100, 200, 500, 0):
             self.page_size.addItem(str(size) if size else "Tất cả", size)
@@ -458,6 +494,140 @@ class MainWindow(QMainWindow):
         layout.addLayout(self.row(self.run_button, self.pause_button, self.stop_button,
             button("Xếp lại cửa sổ", lambda: self.arrange_profiles(True))))
         layout.addWidget(label("Chọn tất cả áp dụng cho mọi trang đã lọc. Chuột phải → Chạy ngay để chạy cùng một tác vụ cho nhóm đã chọn.", "subtitle"))
+
+    def sort_accounts(self):
+        self.model.sort_mode = self.settings["sort_accounts"] = self.sort_box.currentData()
+        self.store.save_settings({"sort_accounts": self.model.sort_mode})
+        self.change_page(-self.model.page)
+
+    def build_groups(self):
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 6, 0)
+        title = QLabel("Quản lý danh mục")
+        font = title.font()
+        font.setBold(True)
+        title.setFont(font)
+        layout.addWidget(title)
+        self.group_search = QLineEdit()
+        self.group_search.setPlaceholderText("Tìm nhóm…")
+        self.group_search.textChanged.connect(self.search_groups)
+        layout.addWidget(self.group_search)
+        self.group_list = QListWidget()
+        self.group_list.setSpacing(2)
+        self.group_list.setAlternatingRowColors(True)
+        self.group_list.itemChanged.connect(self.change_visibility)
+        layout.addWidget(self.group_list, 1)
+        layout.addLayout(self.row(button("Thêm", lambda: self.edit_group()),
+                                  button("Đổi tên", lambda: self.edit_group(self.current_group())),
+                                  button("Xóa", self.remove_group)))
+        layout.addLayout(self.row(button("Hiện hết", lambda: self.show_groups(True)),
+                                  button("Ẩn hết", lambda: self.show_groups(False))))
+        self.group_signature = None
+        return panel
+
+    def toggle_groups(self, visible):
+        self.group_panel.setVisible(visible)
+        self.settings["groups_panel"] = visible
+        self.store.save_settings({"groups_panel": visible})
+
+    def current_group(self):
+        item = self.group_list.currentItem()
+        return item.data(Qt.UserRole) if item else 0
+
+    def search_groups(self):
+        query = self.group_search.text().strip().casefold()
+        for i in range(self.group_list.count()):
+            item = self.group_list.item(i)
+            item.setHidden(query not in item.toolTip().casefold())
+
+    def refresh_groups(self, rows):
+        self.model.groups = self.store.groups()
+        counts = Counter(a["group_id"] or 0 for a in rows)
+        hidden = self.model.hidden_groups
+        signature = (self.model.groups, counts, frozenset(hidden))
+        if signature == self.group_signature:
+            return
+        self.group_signature = signature
+        current = self.current_group()
+        self.group_list.blockSignals(True)
+        self.group_list.clear()
+        for gid, name in [(0, "Chưa phân nhóm"), *self.model.groups.items()]:
+            item = QListWidgetItem(f"{name}  ({counts[gid]})")
+            item.setSizeHint(QSize(0, 30))
+            item.setToolTip(name)
+            item.setData(Qt.UserRole, gid)
+            item.setCheckState(Qt.Unchecked if gid in hidden else Qt.Checked)
+            self.group_list.addItem(item)
+            if gid == current:
+                self.group_list.setCurrentItem(item)
+        self.group_list.blockSignals(False)
+        self.group_toggle.setText(f"Danh mục ({len(hidden)} ẩn)" if hidden else "Danh mục")
+        self.search_groups()
+
+    def save_visibility(self, rebuild=True):
+        self.settings["hidden_groups"] = sorted(self.model.hidden_groups)
+        self.store.save_settings({"hidden_groups": self.settings["hidden_groups"]})
+        self.model.page = 0
+        if rebuild:
+            self.refresh_groups(self.model.all_rows)
+        else:
+            hidden = len(self.model.hidden_groups)
+            self.group_toggle.setText(f"Danh mục ({hidden} ẩn)" if hidden else "Danh mục")
+            self.group_signature = None
+        self.model.refresh(self.model.all_rows)
+
+    def change_visibility(self, item):
+        gid = item.data(Qt.UserRole)
+        if item.checkState() == Qt.Checked:
+            self.model.hidden_groups.discard(gid)
+        else:
+            self.model.hidden_groups.add(gid)
+        self.save_visibility(rebuild=False)
+
+    def show_groups(self, visible):
+        self.model.hidden_groups = set() if visible else {0, *self.model.groups}
+        self.save_visibility()
+
+    def edit_group(self, group_id=None, keys=None):
+        if group_id == 0:
+            self.statusBar().showMessage("Chọn một nhóm đã tạo để đổi tên.", 4000)
+            return
+        name, ok = QInputDialog.getText(self, "Đổi tên nhóm" if group_id else "Tạo nhóm mới",
+                                       "Tên nhóm", text=self.model.groups.get(group_id, ""))
+        if ok:
+            try:
+                gid = self.store.save_group(name, group_id)
+                self.group_search.clear()
+                if keys:
+                    self.assign_group(keys, gid)
+                else:
+                    self.refresh()
+            except AppError as exc:
+                self.error(str(exc))
+
+    def assign_group(self, keys, group_id):
+        try:
+            self.store.assign_group(keys, group_id)
+            self.refresh()
+            self.statusBar().showMessage(f"Đã cập nhật nhóm cho {len(keys)} tài khoản.", 4000)
+        except AppError as exc:
+            self.error(str(exc))
+
+    def remove_group(self):
+        gid = self.current_group()
+        if not gid:
+            self.statusBar().showMessage("Chọn một nhóm đã tạo để xóa.", 4000)
+            return
+        if QMessageBox.question(self, "Xóa nhóm", f"Xóa nhóm {self.model.groups[gid]}? "
+                "Tài khoản được giữ lại trong Chưa phân nhóm.", QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No) == QMessageBox.Yes:
+            self.store.delete_group(gid)
+            self.model.hidden_groups.discard(gid)
+            self.model.hidden_groups.discard(0)
+            self.settings["hidden_groups"] = sorted(self.model.hidden_groups)
+            self.store.save_settings({"hidden_groups": self.settings["hidden_groups"]})
+            self.refresh()
 
     def check_day(self):
         if not self.closing and self.count_day != time.strftime("%Y-%m-%d"):
@@ -498,15 +668,11 @@ class MainWindow(QMainWindow):
         dialog.setWindowTitle("Lọc tài khoản")
         form = QFormLayout(dialog)
         ranges, checks = {}, {}
-        for field, title in (("followers", "Follower"), ("likes", "Tim")):
-            pair = []
-            for suffix, hint in (("_min", "Từ"), ("_max", "Đến")):
-                key = field + suffix
-                box = QLineEdit(str(self.model.filters.get(key, "")))
-                box.setPlaceholderText(hint)
-                ranges[key] = box
-                pair.append(box)
-            form.addRow(title, self.row(*pair))
+        for key, hint in (("likes_min", "Từ"), ("likes_max", "Đến")):
+            box = QLineEdit(str(self.model.filters.get(key, "")))
+            box.setPlaceholderText(hint)
+            ranges[key] = box
+        form.addRow("Tim", self.row(*ranges.values()))
         for key, title in (("no_proxy", "Chưa có proxy"), ("no_login", "Chưa đăng nhập (chưa có TikTok ID)"),
                            ("no_video", "Chưa từng đăng video qua app"), ("no_today", "Chưa đăng video hôm nay")):
             checks[key] = QCheckBox(title)
@@ -520,8 +686,7 @@ class MainWindow(QMainWindow):
         form.addRow(actions)
         while dialog.exec() == QDialog.Accepted:
             values = {k: counter_value(b.text()) for k, b in ranges.items() if b.text().strip()}
-            if None in values.values() or any(values.get(k+"_min", 0) > values.get(k+"_max", float("inf"))
-                                             for k in ("followers", "likes")):
+            if None in values.values() or values.get("likes_min", 0) > values.get("likes_max", float("inf")):
                 QMessageBox.warning(dialog, "Bộ lọc", "Nhập khoảng số hợp lệ, ví dụ 1000 đến 5K.")
                 continue
             self.model.filters = dict(values, **{k: True for k, b in checks.items() if b.isChecked()})
@@ -756,6 +921,7 @@ class MainWindow(QMainWindow):
         rows = self.store.accounts()
         self.count_day = time.strftime("%Y-%m-%d")
         counts = self.store.publication_counts()
+        self.refresh_groups(rows)
         for row in rows:
             row.update(counts.get(row["key"], {}))
         leases = self.store.leases()
@@ -1339,6 +1505,13 @@ class MainWindow(QMainWindow):
             keys = {clicked}
         menu = QMenu(self)
         self.last_context_menu = menu
+        group_keys = set(self.model.checked) or keys
+        groups = menu.addMenu(f"Gom nhóm ({len(group_keys)})")
+        groups.addAction("Tạo nhóm mới…", lambda: self.edit_group(keys=group_keys))
+        groups.addAction("Bỏ khỏi nhóm", lambda: self.assign_group(group_keys, 0))
+        groups.addSeparator()
+        for group_id, name in self.model.groups.items():
+            groups.addAction(name.replace("&", "&&"), lambda checked=False, g=group_id: self.assign_group(group_keys, g))
         menu.addAction("Thêm / đổi proxy", lambda: self.edit_proxy(self.menu_accounts(keys)))
         menu.addAction("Khôi phục liên kết profile", lambda: self.recover_profiles(self.menu_accounts(keys)))
         menu.addAction("Tạo profile còn thiếu", lambda: self.create_missing_profiles(self.menu_accounts(keys)))

@@ -102,6 +102,7 @@ def parse_proxy(line: str, allow_empty=False) -> ProxySpec:
 
 DEFAULT_SETTINGS = {
     "hidden_columns": [], "page_size": 0,
+    "hidden_groups": [], "sort_accounts": "", "groups_panel": True,
     "threads": 3, "gpm_url": "http://127.0.0.1:19995", "gpm_mode": "auto",
     "gpm_path": "", "browser_version": "", "mail_api_key": "",
     "watch_min": 5, "watch_max": 10, "watch_seconds_min": 8, "watch_seconds_max": 20,
