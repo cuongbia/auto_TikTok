@@ -81,7 +81,7 @@ Proxy nhập `IP:Port:tk:mk|https://nha-cung-cap/link-xoay`. GPM chỉ nhận `I
 
 - Cấu hình xem 5–10 video, thời gian xem, tỷ lệ tim và bình luận tại **Quy trình**. Bình luận để trống thì không gửi bình luận.
 - Cài thư mục ảnh/video chung, caption và hashtag tại **Nội dung đăng**. Từ 0.4.10, app không dùng thư mục riêng cũ khi chọn file mới.
-- Nút chạy bên dưới bảng dùng quy trình đã lưu của từng tài khoản. Các tài khoản trùng cả proxy và thông tin xác thực hoặc dùng chung link xoay sẽ chạy lần lượt.
+- Chọn **Đăng Video**, **Xem Và Tương Tác** hoặc **Đăng Nhập Tự Động** cạnh nút **Chạy** bên dưới bảng. Quy trình áp dụng cho cả nhóm đã chọn trong lượt này. Đăng Video dùng video mà vẫn giữ cấu hình ảnh cho các lượt khác. Khi lượt chạy kết thúc hoặc dừng, ô quy trình trở về trống. Các tài khoản trùng cả proxy và thông tin xác thực hoặc dùng chung link xoay sẽ chạy lần lượt.
 - Khi API xoay lỗi hoặc không phản hồi, app ghi cảnh báo và tiếp tục với proxy đã xác minh trên GPM. IP có thể giữ nguyên.
 - Trước tương tác/đăng bài: khóa profile và proxy, kiểm tra proxy GPM, xoay rồi chờ ngẫu nhiên 5–10 giây trước khi mở trình duyệt.
 - Chọn ngẫu nhiên nội dung trong thư mục trực tiếp. Băm SHA-256 tránh đăng lại nội dung trên cùng tài khoản. Caption hỗ trợ `{id}`, `{username}`, `{filename}`; hashtag nối cuối và bỏ trùng.

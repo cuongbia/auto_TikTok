@@ -481,7 +481,13 @@ class MainWindow(QMainWindow):
         self.day_timer = QTimer(self)
         self.day_timer.timeout.connect(self.check_day)
         self.day_timer.start(30000)
-        self.run_button = button("Chạy đã chọn", lambda: self.start("assigned"), "primary")
+        self.run_mode = QComboBox()
+        self.run_mode.setAccessibleName("Quy trình chạy")
+        self.run_mode.addItem("Chọn quy trình chạy", None)
+        self.run_mode.addItem("Đăng Video", "upload")
+        self.run_mode.addItem("Xem Và Tương Tác", "interact")
+        self.run_mode.addItem("Đăng Nhập Tự Động", "login")
+        self.run_button = button("Chạy đã chọn", self.start_selected, "primary")
         self.pause_button = button("Tạm dừng", self.pause)
         self.stop_button = button("Dừng", self.stop, "danger")
         self.pause_button.setEnabled(False)
@@ -491,7 +497,7 @@ class MainWindow(QMainWindow):
         self.model.modelReset.connect(self.update_selection_count)
         self.table.selectionModel().selectionChanged.connect(self.update_selection_count)
         self.update_selection_count()
-        layout.addLayout(self.row(self.run_button, self.pause_button, self.stop_button,
+        layout.addLayout(self.row(self.run_mode, self.run_button, self.pause_button, self.stop_button,
             button("Xếp lại cửa sổ", lambda: self.arrange_profiles(True))))
         layout.addWidget(label("Chọn tất cả áp dụng cho mọi trang đã lọc. Chuột phải → Chạy ngay để chạy cùng một tác vụ cho nhóm đã chọn.", "subtitle"))
 
@@ -1269,7 +1275,15 @@ class MainWindow(QMainWindow):
         except AppError as exc:
             self.error(str(exc))
 
-    def start(self, mode, accounts=None):
+    def start_selected(self):
+        mode = self.run_mode.currentData()
+        if not mode:
+            QMessageBox.warning(self, "Chọn quy trình", "Vui lòng chọn quy trình chạy trước.")
+            self.run_mode.setFocus()
+            return
+        self.start(mode, video_only=mode == "upload")
+
+    def start(self, mode, accounts=None, *, video_only=False):
         try:
             if self.busy or self.update_pending or (self.engine and self.engine.running):
                 raise AppError("Đang có tác vụ, đợi hoàn tất trước khi chạy lượt mới.")
@@ -1282,11 +1296,14 @@ class MainWindow(QMainWindow):
                     if not spec.raw or not spec.rotate_url:
                         raise AppError("Tài khoản được chọn còn thiếu proxy/link xoay. Gán proxy đầy đủ trước khi chạy.")
             settings = dict(self.settings)
+            if video_only:
+                settings["media_kind"] = "video"
             def ready():
                 return GPM(settings).ready()
             def launch(_):
                 self.engine = Engine(self.store, settings, self.bridge.update.emit, self.bridge.finished.emit)
                 self.engine.start(accounts, mode)
+                self.run_mode.setEnabled(False)
                 self.pause_button.setEnabled(True)
                 self.stop_button.setEnabled(True)
                 self.run_button.setEnabled(False)
@@ -1301,6 +1318,8 @@ class MainWindow(QMainWindow):
             self.refresh_timer.start(250)
 
     def run_finished(self):
+        self.run_mode.setCurrentIndex(0)
+        self.run_mode.setEnabled(True)
         self.pause_button.setEnabled(False)
         self.pause_button.setText("Tạm dừng")
         self.stop_button.setEnabled(False)
@@ -1764,6 +1783,7 @@ class MainWindow(QMainWindow):
         try:
             self.engine = Engine(self.store, self.settings, self.bridge.update.emit, self.bridge.finished.emit)
             self.engine.resume(run_id)
+            self.run_mode.setEnabled(False)
             self.run_button.setEnabled(False)
             self.stop_button.setEnabled(True)
             self.pause_button.setEnabled(True)

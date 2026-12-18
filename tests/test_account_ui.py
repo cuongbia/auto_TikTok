@@ -179,6 +179,45 @@ class AccountUITests(unittest.TestCase):
         self.window.monitor_profiles()
         self.assertEqual(self.store.leases(), [])
 
+    def test_bottom_run_requires_workflow_first(self):
+        w = self.window
+        self.assertIsNone(w.run_mode.currentData())
+        with patch.object(QMessageBox, "warning") as warn, patch.object(w, "start") as start:
+            w.run_button.click()
+            self.assertIn("chọn quy trình chạy trước", warn.call_args.args[2])
+            start.assert_not_called()
+
+    def test_bottom_run_per_batch_mode_and_reset(self):
+        w = self.window
+        for row in self.store.accounts():
+            self.store.update(row["key"], proxy="gateway.example:80|https://rotate.example/")
+        w.refresh()
+        w.select_all(True)
+        media = w.inputs["media_kind"][1]
+        media.setCurrentIndex(media.findData("photo"))
+        with patch.object(w, "async_task", side_effect=lambda fn, callback: callback(None)), \
+                patch("autotik.ui.Engine") as factory:
+            engine = factory.return_value
+            engine.running = False
+            engine.progress = {}
+            for i, mode in enumerate(("upload", "interact", "login"), 1):
+                w.run_mode.setCurrentIndex(i)
+                w.run_button.click()
+                accounts, launched = engine.start.call_args.args
+                self.assertEqual(launched, mode)
+                self.assertEqual(len(accounts), 3)
+                self.assertEqual(factory.call_args.args[1]["media_kind"], "video" if mode == "upload" else "photo")
+                self.assertEqual(self.store.settings()["media_kind"], "photo")
+                self.assertFalse(w.run_mode.isEnabled())
+                self.assertEqual(w.run_mode.currentData(), mode)
+                w.run_finished()
+                self.assertTrue(w.run_mode.isEnabled())
+                self.assertIsNone(w.run_mode.currentData())
+                self.assertEqual(len(w.selected()), 3)
+            self.assertEqual(engine.start.call_count, 3)
+            self.assertTrue(all(a["workflow"] == "full" for a in self.store.accounts()))
+        w.engine = None
+
     def test_selected_count_keeps_hidden_checked_accounts_in_queue(self):
         self.window.select_all(True)
         self.window.search.setText(self.store.accounts()[0]["account_id"])
