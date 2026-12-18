@@ -53,7 +53,12 @@ def wait_for(page, predicate, control, seconds=30):
         if result:
             return result
         # Let Playwright dispatch page events while staying responsive to stop/pause.
-        page.wait_for_timeout(250)
+        try:
+            page.wait_for_timeout(250)
+        except BrowserError:
+            if page.is_closed():
+                raise NeedsManual("Cửa sổ TikTok đã đóng trong khi chờ; kiểm tra profile GPM.") from None
+            control.wait(0.25)
     return None
 
 
@@ -156,46 +161,107 @@ def creation_date(value):
     return ""
 
 
-def account_info(page, control):
-    if not re.search(r"tiktok\.com/@([^/?]+)", page.url):
-        page.goto("https://www.tiktok.com/profile", wait_until="domcontentloaded", timeout=45000)
-    control.wait(2)
-    if not re.search(r"tiktok\.com/@([^/?]+)", page.url):
-        anchor = visible(page, ["a[data-e2e='nav-profile']", "a[data-e2e='profile-anchor']", "a[href^='/@'][aria-label='Profile']"])
-        if anchor:
-            anchor.click()
-            control.wait(2)
-    match = re.search(r"tiktok\.com/@([^/?]+)", page.url)
-    if not match:
-        raise AppError("Chưa xác định được trang hồ sơ của tài khoản đang đăng nhập.")
-    username = match.group(1)
-    result = {"username": username, "updated": datetime.now(timezone.utc).isoformat()}
-    # Hydration data gives exact numeric values instead of abbreviated counters.
-    payload = page.locator("script#__UNIVERSAL_DATA_FOR_REHYDRATION__")
-    if payload.count():
-        try:
-            data = json.loads(payload.first.text_content())
-            detail = data.get("__DEFAULT_SCOPE__", {}).get("webapp.user-detail", {}).get("userInfo", {})
-            user, stats = detail.get("user", {}), detail.get("stats", {})
-            if user.get("uniqueId", "").lower() == username.lower():
-                created = creation_date(user.get("createTime") or user.get("create_time"))
-                if created:
-                    result["created_date"] = created
-                result.update(user_id=str(user.get("id", "")), name=user.get("nickname", ""),
-                              avatar=user.get("avatarThumb") or user.get("avatarMedium", ""))
-                for field, source in (("followers", "followerCount"), ("following", "followingCount"), ("likes", "heartCount")):
-                    if source in stats:
+def creation_date_from_user_id(user_id):
+    try:
+        raw = str(user_id or "").strip()
+        if not raw.isdecimal():
+            return ""
+        timestamp = int(raw) >> 32
+        if 1451606400 <= timestamp <= time.time():
+            return creation_date(timestamp)
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
+    return ""
+
+
+def _read_hydration(page):
+    try:
+        payload = page.locator("script#__UNIVERSAL_DATA_FOR_REHYDRATION__")
+        if payload.count():
+            return json.loads(payload.first.text_content() or "{}")
+    except (BrowserError, ValueError, TypeError):
+        pass
+    return {}
+
+
+def _apply_hydration(result, data, username):
+    scope = data.get("__DEFAULT_SCOPE__", {}) if isinstance(data, dict) else {}
+    detail = scope.get("webapp.user-detail", {}).get("userInfo", {})
+    user, stats = detail.get("user", {}), detail.get("stats", {})
+    if isinstance(user, dict) and user.get("uniqueId", "").lower() == username.lower():
+        uid = str(user.get("id", "") or "")
+        created = creation_date(user.get("createTime") or user.get("create_time")) or creation_date_from_user_id(uid)
+        if created:
+            result["created_date"] = created
+        if uid:
+            result["user_id"] = uid
+        if user.get("nickname"):
+            result["name"] = user.get("nickname", "")
+        avatar = user.get("avatarThumb") or user.get("avatarMedium") or user.get("avatarLarger") or ""
+        if avatar:
+            result["avatar"] = avatar
+        if isinstance(stats, dict):
+            for field, sources in (("followers", ("followerCount",)), ("following", ("followingCount",)), ("likes", ("heartCount", "heart"))):
+                for source in sources:
+                    if source in stats and stats[source] is not None:
                         result[field] = int(stats[source])
-        except (ValueError, TypeError, AttributeError):
-            pass
-    for field, selector in (("followers", "followers-count"), ("following", "following-count"), ("likes", "likes-count")):
-        loc = visible(page, [f"[data-e2e='{selector}']"])
-        if field not in result and loc:
-            result[field] = loc.inner_text().strip()
-    avatar = visible(page, ["[data-e2e='user-avatar'] img", "img[class*='ImgAvatar']"])
-    if not result.get("avatar") and avatar:
-        result["avatar"] = avatar.get_attribute("src") or ""
-    name = visible(page, ["[data-e2e='user-subtitle']"])
-    if not result.get("name") and name:
-        result["name"] = name.inner_text().strip()
-    return result
+                        break
+        return True
+    ctx_user = scope.get("webapp.app-context", {}).get("user", {})
+    if isinstance(ctx_user, dict) and ctx_user.get("uniqueId", "").lower() == username.lower():
+        uid = str(ctx_user.get("uid") or ctx_user.get("id") or "")
+        if uid and not result.get("user_id"):
+            result["user_id"] = uid
+        created = creation_date(ctx_user.get("createTime") or ctx_user.get("create_time")) or creation_date_from_user_id(uid)
+        if created and not result.get("created_date"):
+            result["created_date"] = created
+        if ctx_user.get("nickName") and not result.get("name"):
+            result["name"] = ctx_user["nickName"]
+    return False
+
+
+def account_info(page, control):
+    try:
+        if not re.search(r"tiktok\.com/@([^/?]+)", page.url):
+            page.goto("https://www.tiktok.com/profile", wait_until="domcontentloaded", timeout=45000)
+        control.wait(2)
+        if not re.search(r"tiktok\.com/@([^/?]+)", page.url):
+            anchor = visible(page, ["a[data-e2e='nav-profile']", "a[data-e2e='profile-anchor']", "a[href^='/@'][aria-label='Profile']"])
+            if anchor:
+                anchor.click()
+                control.wait(2)
+        match = re.search(r"tiktok\.com/@([^/?]+)", page.url)
+        username = match.group(1) if match else ""
+        data = _read_hydration(page)
+        if not username:
+            scope = data.get("__DEFAULT_SCOPE__", {}) if isinstance(data, dict) else {}
+            username = str(scope.get("webapp.app-context", {}).get("user", {}).get("uniqueId") or "").strip()
+        if not username:
+            raise AppError("Chưa xác định được trang hồ sơ của tài khoản đang đăng nhập.")
+        result = {"username": username, "updated": datetime.now(timezone.utc).isoformat()}
+        # Hydration data gives exact numeric values, user_id and creation date.
+        # SPA navigation from /foryou or /profile leaves stale SSR JSON; reload /@username once if needed.
+        if not _apply_hydration(result, data, username):
+            try:
+                page.goto(f"https://www.tiktok.com/@{username}", wait_until="domcontentloaded", timeout=45000)
+                control.wait(2)
+                _apply_hydration(result, _read_hydration(page), username)
+            except BrowserError:
+                pass
+        for field, selector in (("followers", "followers-count"), ("following", "following-count"), ("likes", "likes-count")):
+            loc = visible(page, [f"[data-e2e='{selector}']"])
+            if field not in result and loc:
+                result[field] = loc.inner_text().strip()
+        avatar = visible(page, ["[data-e2e='user-avatar'] img", "img[class*='ImgAvatar']"])
+        if not result.get("avatar") and avatar:
+            result["avatar"] = avatar.get_attribute("src") or ""
+        name = visible(page, ["[data-e2e='user-subtitle']"])
+        if not result.get("name") and name:
+            result["name"] = name.inner_text().strip()
+        if not result.get("created_date") and result.get("user_id"):
+            created = creation_date_from_user_id(result["user_id"])
+            if created:
+                result["created_date"] = created
+        return result
+    except BrowserError:
+        raise AppError("Không tải được trang hồ sơ TikTok để cập nhật thông tin.") from None

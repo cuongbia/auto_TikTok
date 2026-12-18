@@ -284,10 +284,12 @@ class BrowserTests(unittest.TestCase):
         self.assertTrue(any("120 giây" in message for message in reports))
 
     def test_creation_date_only_from_matching_profile(self):
-        from autotik.tiktok import creation_date
+        from autotik.tiktok import creation_date, creation_date_from_user_id
         self.assertEqual(creation_date(1623758400000), creation_date(1623758400))
         self.assertEqual(creation_date(0), "")
         self.assertEqual(creation_date("unknown"), "")
+        self.assertEqual(creation_date_from_user_id(str(1623758400 << 32)), "15/06/2021")
+        self.assertEqual(creation_date_from_user_id("12345"), "")
         self.page.goto("https://www.tiktok.com/@fixture_user")
         html = """<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">
         {"__DEFAULT_SCOPE__":{"webapp.user-detail":{"userInfo":{"user":{
@@ -296,6 +298,42 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(tiktok.account_info(self.page, self.control)["created_date"], "15/06/2021")
         self.page.set_content(html.replace("fixture_user", "other_user"))
         self.assertNotIn("created_date", tiktok.account_info(self.page, self.control))
+
+    def test_account_info_reloads_profile_ssr_and_decodes_snowflake_date(self):
+        uid = str(1657411200 << 32)
+        ssr = f"""<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">
+        {{"__DEFAULT_SCOPE__":{{"webapp.user-detail":{{"userInfo":{{
+            "user":{{"id":"{uid}","uniqueId":"spa_user","nickname":"SPA Name","createTime":0,"avatarThumb":"https://img.example/a.jpg"}},
+            "stats":{{"followerCount":87,"followingCount":40,"heartCount":120}}
+        }}}}}}}}</script>"""
+        self.context.unroute("**/*")
+        def serve(route):
+            if "/@spa_user" in route.request.url:
+                route.fulfill(status=200, content_type="text/html; charset=utf-8", body=ssr)
+            else:
+                route.fulfill(status=200, content_type="text/html; charset=utf-8",
+                              body="<a data-e2e='nav-profile' href='/@spa_user'>Profile</a>")
+        self.context.route("**/*", serve)
+        self.page.goto("https://www.tiktok.com/foryou")
+        info = tiktok.account_info(self.page, self.control)
+        self.assertEqual(info["username"], "spa_user")
+        self.assertEqual(info["user_id"], uid)
+        self.assertEqual(info["followers"], 87)
+        self.assertEqual(info["following"], 40)
+        self.assertEqual(info["likes"], 120)
+        self.assertEqual(info["created_date"], "10/07/2022")
+
+    def test_finish_upload_survives_navigation_browser_error_and_completes_hold(self):
+        from playwright.sync_api import Error as BrowserError
+        from unittest.mock import MagicMock
+        page = MagicMock()
+        page.url = "https://www.tiktok.com/tiktokstudio/upload"
+        page.frames = []
+        page.goto.side_effect = BrowserError("net::ERR_ABORTED")
+        progress = {}
+        tiktok.finish_upload(page, self.control, lambda _: None, progress, lambda: None)
+        self.assertTrue(progress["content_checked"])
+        self.assertEqual(progress["remaining"], 0)
 
     def test_existing_session_never_requests_mail(self):
         self.context.unroute("**/*")
@@ -377,6 +415,64 @@ class BrowserTests(unittest.TestCase):
                 self.assertEqual(result["username"], "fixture_user")
                 self.assertEqual(self.page.evaluate("sessionStorage.getItem('otp')"), "624225")
                 self.assertFalse(any("thủ công" in msg for msg in reports))
+
+    def test_otp_resends_up_to_third_attempt_when_first_two_time_out(self):
+        from autotik.models import OTPTimeout
+        self.login_html = """<input name='username'><input type='password'>
+        <button type='submit' onclick="openVerify()">Log in</button>
+        <div id='modal' hidden role='dialog'>
+            <h2>Verify identity</h2>
+            <input placeholder='Enter code'>
+            <div id='resend' style='cursor:pointer' onclick="clickedResend()">Resend code 1s</div>
+            <div id='next' role='button' onclick="sessionStorage.setItem('otp',modal.querySelector('input').value);
+                document.body.innerHTML='<a data-e2e=nav-profile href=/@fixture_user>Profile</a>'">Next</div>
+        </div>
+        <script>
+        sessionStorage.setItem('resends', '0');
+        function openVerify(){ modal.hidden = false; setTimeout(()=>{ resend.textContent = 'Resend code'; }, 150); }
+        function clickedResend(){
+            sessionStorage.setItem('resends', String(Number(sessionStorage.getItem('resends') || 0) + 1));
+            resend.textContent = 'Resend code 1s';
+            setTimeout(()=>{ resend.textContent = 'Resend code'; }, 150);
+        }
+        </script>"""
+        account = dict(parse_account("id|fixture@somoj.com|mailpass|tikpass").__dict__)
+        class Mail:
+            reads = 0
+            waits = 0
+            def baseline(inner, control=None):
+                inner.reads += 1
+                return {f"b{inner.reads}"}
+            def wait_code(inner, baseline, control, seconds):
+                inner.waits += 1
+                self.assertEqual(baseline, {f"b{inner.waits}"})
+                if inner.waits < 3:
+                    raise OTPTimeout("timeout")
+                return "778899"
+        mail = Mail()
+        with patch("autotik.tiktok.mail_provider", return_value=mail):
+            result = tiktok.login(self.page, account, dict(DEFAULT_SETTINGS, mail_api_key=""), self.control, lambda _: None)
+        self.assertEqual(result["username"], "fixture_user")
+        self.assertEqual(self.page.evaluate("sessionStorage.getItem('otp')"), "778899")
+        self.assertEqual(self.page.evaluate("sessionStorage.getItem('resends')"), "2")
+        self.assertEqual(mail.waits, 3)
+
+    def test_otp_auth_error_does_not_click_resend(self):
+        self.login_html = """<input name='username'><input type='password'>
+        <button type='submit' onclick="modal.hidden=false">Log in</button>
+        <div id='modal' hidden role='dialog'>
+            <input placeholder='Enter code'>
+            <div id='resend' style='cursor:pointer' onclick="window.resends=(window.resends||0)+1">Resend code</div>
+        </div>"""
+        account = dict(parse_account("id|fixture@somoj.com|mailpass|tikpass").__dict__)
+        class Mail:
+            def baseline(inner, control=None):
+                return set()
+            def wait_code(inner, baseline, control, seconds):
+                raise NeedsManual("Mail.tm từ chối đăng nhập hộp thư")
+        with patch("autotik.tiktok.mail_provider", return_value=Mail()), self.assertRaisesRegex(NeedsManual, "từ chối"):
+            tiktok.login(self.page, account, dict(DEFAULT_SETTINGS, mail_api_key=""), self.control, lambda _: None)
+        self.assertIsNone(self.page.evaluate("window.resends"))
 
     def test_studio_session_recovers_after_delayed_login_screen_without_avatar(self):
         self.timeout_patch.stop()

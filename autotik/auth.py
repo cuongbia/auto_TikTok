@@ -5,10 +5,12 @@ from urllib.parse import urlsplit
 from playwright.sync_api import Error as BrowserError
 from . import tiktok as web
 from .mail import mail_configured
-from .models import NeedsManual, AppError
+from .models import NeedsManual, OTPTimeout, AppError
 
 PROFILE_URL = "https://www.tiktok.com/profile"
 OTP_DELIVERY_WAIT = 15
+OTP_MAX_ATTEMPTS = 3
+OTP_RESEND_POLL_SECONDS = 45
 LOGIN_SETTLE_RANGE = (30, 60)
 OTP_SELECTORS = [
     "input[autocomplete='one-time-code']", "input[name='code']",
@@ -19,6 +21,7 @@ OTP_SELECTORS = [
 ]
 CONFIRM_TEXT = re.compile(r"^\s*(?:Tiếp|Next|Xác\s+nhận|Tiếp\s+tục|Continue|Verify)\s*$", re.I)
 SEND_CODE_TEXT = re.compile(r"^\s*(?:Send\s+code|Gửi\s+mã)\s*$", re.I)
+RESEND_CODE_TEXT = re.compile(r"^\s*(?:Resend\s+code|Gửi\s+lại\s+mã|Resend|Gửi\s+lại|Send\s+code|Gửi\s+mã)\s*$", re.I)
 
 
 def scopes(page):
@@ -87,17 +90,59 @@ def email_method(page):
     return None
 
 
-def send_code_button(page):
+def _action_by_text(page, pattern):
     for frame in scopes(page):
         try:
-            candidates = frame.get_by_role("button", name=SEND_CODE_TEXT).or_(
-                frame.locator("button, [role='button'], a").filter(has_text=SEND_CODE_TEXT))
+            candidates = frame.get_by_role("button", name=pattern).or_(
+                frame.locator("button, [role='button'], a").filter(has_text=pattern))
             for item in candidates.all()[:8]:
-                if ready_control(item):
+                if not ready_control(item):
+                    continue
+                try:
+                    item.click(trial=True, timeout=600)
                     return item
+                except BrowserError:
+                    continue
+            for item in frame.get_by_text(pattern).all()[:8]:
+                if not ready_control(item):
+                    continue
+                allowed = item.evaluate(r"""el => {
+                    if (el.closest('input, textarea, [contenteditable=true]')) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.pointerEvents === 'none') return false;
+                    return style.cursor === 'pointer'
+                        || !!el.closest('[role=dialog], [class*=verify], [class*=Verify], [class*=code], [class*=Code], [class*=btn], [class*=button]');
+                }""")
+                if not allowed:
+                    continue
+                try:
+                    item.click(trial=True, timeout=600)
+                    return item
+                except BrowserError:
+                    continue
         except BrowserError:
             continue
     return None
+
+
+def send_code_button(page):
+    return _action_by_text(page, SEND_CODE_TEXT)
+
+
+def resend_code_button(page):
+    return _action_by_text(page, RESEND_CODE_TEXT)
+
+
+def _click_control(element):
+    try:
+        element.click(timeout=5000, no_wait_after=True)
+        return True
+    except BrowserError:
+        try:
+            element.evaluate("el => el.click()")
+            return True
+        except BrowserError:
+            return False
 
 
 def confirm_button(page):
@@ -253,14 +298,32 @@ def login(page, account, settings, control, report, provider_factory):
     if send:
         baseline = provider.baseline(control)
         control.check()
-        send.click()
+        _click_control(send)
     if baseline is None:
         raise NeedsManual("Chưa có mốc thư mới an toàn cho OTP đã gửi; giữ profile để xác minh thủ công.")
-    for remaining in range(OTP_DELIVERY_WAIT, 0, -3):
-        report(f"[65%] Chờ TikTok gửi OTP email mới ({remaining}s)")
-        control.wait(min(3, remaining))
-    report("[70%] Đang lấy OTP mới từ hộp thư đã cấu hình")
-    code = provider.wait_code(baseline, control, settings["otp_timeout"])
+    code = None
+    for attempt in range(1, OTP_MAX_ATTEMPTS + 1):
+        suffix = f" (lần {attempt}/{OTP_MAX_ATTEMPTS})" if attempt > 1 else ""
+        for remaining in range(OTP_DELIVERY_WAIT, 0, -3):
+            report(f"[65%] Chờ TikTok gửi OTP email mới{suffix} ({remaining}s)")
+            control.wait(min(3, remaining))
+        report(f"[70%] Đang lấy OTP mới từ hộp thư đã cấu hình{suffix}")
+        poll_seconds = min(settings["otp_timeout"], OTP_RESEND_POLL_SECONDS) if attempt < OTP_MAX_ATTEMPTS else settings["otp_timeout"]
+        try:
+            code = provider.wait_code(baseline, control, poll_seconds)
+            break
+        except OTPTimeout:
+            if attempt >= OTP_MAX_ATTEMPTS:
+                raise OTPTimeout(f"Hết thời gian chờ OTP mới sau {OTP_MAX_ATTEMPTS} lần gửi mã. Kiểm tra email rồi chạy lại đăng nhập.") from None
+            report(f"[65%] Chưa có OTP ở lần {attempt}/{OTP_MAX_ATTEMPTS}; chờ nút Gửi lại mã")
+            resend = web.wait_for(page, lambda: resend_code_button(page), control, 25)
+            if not resend:
+                raise
+            baseline = provider.baseline(control)
+            control.check()
+            if not _click_control(resend):
+                raise NeedsManual("Không bấm được nút Gửi lại mã; giữ profile để kiểm tra.") from None
+            report(f"[65%] Đã bấm gửi lại mã lần {attempt + 1}/{OTP_MAX_ATTEMPTS}")
     boxes = otp_boxes(page)
     if len(boxes) == 1:
         type_value(boxes[0], code, control)

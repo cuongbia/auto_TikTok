@@ -12,6 +12,10 @@ class NeedsManual(AppError):
     pass
 
 
+class OTPTimeout(NeedsManual):
+    pass
+
+
 class Cancelled(AppError):
     pass
 

@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 import requests
 
-from .models import AppError, NeedsManual, provider_for_email
+from .models import AppError, NeedsManual, OTPTimeout, provider_for_email
 
 _rate_lock = threading.Lock()
 _next_request = 0.0
@@ -108,7 +108,7 @@ class WebMail:
                     return match.group(1)
                 seen.add(mid)
             control.wait(3)
-        raise NeedsManual("Hết thời gian chờ OTP mới. Kiểm tra email rồi chạy lại đăng nhập.")
+        raise OTPTimeout("Hết thời gian chờ OTP mới. Kiểm tra email rồi chạy lại đăng nhập.")
 
 
 class Hotmail:
@@ -168,7 +168,7 @@ class Hotmail:
                 if match:
                     return match.group(1)
             control.wait(5)
-        raise NeedsManual("Hết thời gian chờ thư TikTok mới trong Hotmail.")
+        raise OTPTimeout("Hết thời gian chờ thư TikTok mới trong Hotmail.")
 
 
 class MailTM:
@@ -276,7 +276,7 @@ class MailTM:
                         return match.group(1)
                 seen.add(mid)
             control.wait(3)
-        raise NeedsManual("Hết thời gian chờ OTP mới trong Mail.tm. Kiểm tra hộp thư rồi chạy lại đăng nhập.")
+        raise OTPTimeout("Hết thời gian chờ OTP mới trong Mail.tm. Kiểm tra hộp thư rồi chạy lại đăng nhập.")
 
 
 def account_provider(account):

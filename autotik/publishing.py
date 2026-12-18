@@ -48,33 +48,37 @@ def studio_page(page):
 
 def next_popup(page):
     for frame in scopes(page):
-        cancel = web.visible(frame, ["[role='dialog']:has-text('muốn thoát') button:text-is('Hủy')",
-                                     "[role='dialog']:has-text('không được lưu') button:text-is('Hủy')",
-                                     "[role='dialog']:has-text('want to leave') button:text-is('Cancel')",
-                                     "[role='dialog']:has-text('want to exit') button:text-is('Cancel')"])
-        if cancel and cancel.is_enabled():
-            return cancel
-        # Studio also uses plain overlay divs and tooltips with nested spans.
-        for button in frame.locator("button:visible").filter(
-                has_text=re.compile(r"^\s*(Bật|Turn on|Đã hiểu|Got it|Chấp nhận tất cả|Accept all)\s*$", re.I)).all():
-            if not button.is_enabled():
-                continue
-            if button.inner_text().strip().lower() in ("bật", "turn on"):
-                # Do not switch on unrelated settings elsewhere on the upload page.
-                if not button.evaluate("""el => {
-                    for (let box = el.parentElement; box && box !== document.body; box = box.parentElement) {
-                        if (/kiểm tra (nội dung|tự động)|bản quyền|content check|copyright|automatic checks|check.*content/i.test(box.innerText)
-                            && !box.querySelector('input[type=file], [contenteditable=true]')) return true;
-                    }
-                    return false;
-                }"""):
+        try:
+            cancel = web.visible(frame, ["[role='dialog']:has-text('muốn thoát') button:text-is('Hủy')",
+                                         "[role='dialog']:has-text('không được lưu') button:text-is('Hủy')",
+                                         "[role='dialog']:has-text('want to leave') button:text-is('Cancel')",
+                                         "[role='dialog']:has-text('want to exit') button:text-is('Cancel')"])
+            if cancel and cancel.is_enabled():
+                return cancel
+            # Studio also uses plain overlay divs and tooltips with nested spans.
+            for button in frame.locator("button:visible").filter(
+                    has_text=re.compile(r"^\s*(Bật|Turn on|Đã hiểu|Got it|Chấp nhận tất cả|Accept all)\s*$", re.I)).all():
+                if not button.is_enabled():
                     continue
-            try:
-                button.click(trial=True, timeout=400)
-            except BrowserError:
-                # A higher overlay can cover another still-visible prompt.
-                continue
-            return button
+                if button.inner_text().strip().lower() in ("bật", "turn on"):
+                    # Do not switch on unrelated settings elsewhere on the upload page.
+                    if not button.evaluate("""el => {
+                        for (let box = el.parentElement; box && box !== document.body; box = box.parentElement) {
+                            if (/kiểm tra (nội dung|tự động)|bản quyền|content check|copyright|automatic checks|check.*content/i.test(box.innerText)
+                                && !box.querySelector('input[type=file], [contenteditable=true]')) return true;
+                        }
+                        return false;
+                    }"""):
+                        continue
+                try:
+                    button.click(trial=True, timeout=400)
+                except BrowserError:
+                    # A higher overlay can cover another still-visible prompt.
+                    continue
+                return button
+        except BrowserError:
+            continue
+    return None
 
 
 def dismiss_popups(page, control):
@@ -85,7 +89,10 @@ def dismiss_popups(page, control):
         if not popup:
             return
         control.check()
-        popup.click(timeout=1000)
+        try:
+            popup.click(timeout=1000)
+        except BrowserError:
+            continue
         control.wait(1.5)
 
 
@@ -175,9 +182,12 @@ def publication_evidence(page):
                                "text=/Bài (viết|đăng) của bạn đã được đăng/i",
                                "button:text-is('Quản lý bài đăng')", "button:text-is('Manage your posts')",
                          "button:text-is('Đăng một video khác')", "button:text-is('Upload another video')"]:
-            for item in frame.locator(selector).all()[:16]:
-                if item.is_visible():
-                    evidence.add(item.inner_text().strip())
+            try:
+                for item in frame.locator(selector).all()[:16]:
+                    if item.is_visible():
+                        evidence.add(item.inner_text().strip())
+            except BrowserError:
+                continue
     return evidence
 
 
@@ -358,23 +368,39 @@ def _upload(page, files, caption, kind, control, report, on_submit):
 
 
 def finish_upload(page, control, report, progress, save_progress):
-    if progress.get("content_checked") and not content_page(page) and not any(web.visible(frame, ["button[data-e2e='post_video_button']"]) for frame in scopes(page)):
-        page.goto(CONTENT_URL, wait_until="domcontentloaded", timeout=45000)
+    def safe_goto_content():
+        try:
+            page.goto(CONTENT_URL, wait_until="domcontentloaded", timeout=45000)
+        except BrowserError:
+            pass
+
+    def has_post_button():
+        try:
+            return any(web.visible(frame, ["button[data-e2e='post_video_button']"]) for frame in scopes(page))
+        except BrowserError:
+            return False
+
+    if progress.get("content_checked") and not content_page(page) and not has_post_button():
+        safe_goto_content()
     if not progress.get("content_checked"):
         for _ in range(15):
             control.check()
             if content_page(page):
                 break
             dismiss_popups(page, control)
-            manage = next((b for frame in scopes(page) for b in frame.locator("button:text-is('Quản lý bài đăng'), button:text-is('Manage your posts')").all()
-                           if b.is_visible() and b.is_enabled()), None)
-            if manage:
-                manage.click()
+            try:
+                manage = next((b for frame in scopes(page)
+                               for b in frame.locator("button:text-is('Quản lý bài đăng'), button:text-is('Manage your posts')").all()
+                               if b.is_visible() and b.is_enabled()), None)
+                if manage:
+                    manage.click(timeout=5000, no_wait_after=True)
+            except BrowserError:
+                pass
             if content_page(page):
                 break
             control.wait(1)
-        if not content_page(page) and not any(web.visible(frame, ["button[data-e2e='post_video_button']"]) for frame in scopes(page)):
-            page.goto(CONTENT_URL, wait_until="domcontentloaded", timeout=45000)
+        if not content_page(page) and not has_post_button():
+            safe_goto_content()
         progress["content_checked"] = True
         save_progress()
     remaining = progress.setdefault("remaining", POST_SETTLE_SECONDS)

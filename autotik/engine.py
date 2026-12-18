@@ -301,6 +301,7 @@ class Engine:
         cdp = self.store.session(account["profile_id"])
         attempted_open = bool(cdp or self.store.session_process(account["profile_id"]))
         yielded = False
+        stage = "preflight"
         progress = self.store.checkpoint(job)
         done = progress.setdefault("done", [])
         def completed(step):
@@ -343,6 +344,7 @@ class Engine:
                 report(f"Đợi proxy ổn định {delay:.1f}s")
                 self.control.wait(delay)
             self.control.boundary()
+            stage = "open"
             report("Đang mở profile GPM")
             attempted_open = True
             tile = placement(slot, self.window_count)
@@ -367,6 +369,7 @@ class Engine:
                     self.store.job(job, "manual", "Đóng profile từ app sau khi đăng nhập xong")
                     return
                 if mode in ("login", "full") and "login" not in done:
+                    stage = "login"
                     identity = tiktok.login(page, account, self.settings, self.control, report)
                     if isinstance(identity, dict) and identity.get("username"):
                         info = dict(account.get("info", {}), **identity)
@@ -374,15 +377,18 @@ class Engine:
                     completed("login")
                 elif mode != "upload" and not (mode == "full" and "interact" in done):
                     # Upload checks the Studio session directly, without relying on feed icons.
+                    stage = "session"
                     tiktok.require_login(page, self.control)
                 self.control.boundary()
                 if mode in ("interact", "full") and "interact" not in done:
+                    stage = "interact"
                     tiktok.interact(page, self.settings, self.control, report,
                                     progress=progress.setdefault("interaction", {}),
                                     save_progress=lambda: self.store.checkpoint(job, progress))
                     completed("interact")
                 self.control.boundary()
                 if mode in ("upload", "full") and "upload" not in done:
+                    stage = "upload"
                     media = self.store.job_media(job)
                     if any(r["state"] == "submitted" for r in media):
                         raise NeedsManual("Bài đã gửi trước cập nhật: cần xác minh kết quả, không tự đăng lại.")
@@ -406,6 +412,7 @@ class Engine:
                         self.store.media_state(job, "confirmed")
                         completed("upload")
                 if mode in ("upload", "full") and "upload" in done:
+                    stage = "post_settle"
                     # Older run snapshots never opted into deleting source files.
                     if self.settings.get("delete_video_after_post", False) and self.settings["media_kind"] == "video":
                         queue_posted_video_cleanup(self.store, job)
@@ -416,18 +423,28 @@ class Engine:
                         completed("post_settle")
                     cleanup_posted_videos(self.store, report)
                 self.control.boundary()
+                stage = "info"
                 try:
                     info = tiktok.account_info(page, self.control)
                     previous = account.get("info", {})
-                    if previous.get("created_date") and previous.get("username") == info.get("username"):
-                        info.setdefault("created_date", previous["created_date"])
+                    if previous.get("username") == info.get("username"):
+                        for field in ("user_id", "created_date", "name", "avatar"):
+                            if previous.get(field) and not info.get(field):
+                                info[field] = previous[field]
+                    if not info.get("created_date") and info.get("user_id"):
+                        created = tiktok.creation_date_from_user_id(info["user_id"])
+                        if created:
+                            info["created_date"] = created
                     self.store.update(key, info=info)
                     completed("info")
-                except AppError as exc:
+                except (Cancelled, UpdateCheckpoint, NeedsManual):
+                    raise
+                except Exception as exc:
                     if mode == "info":
                         raise
-                    self.store.record_error(key, "info", str(exc))
-                    report("Tác vụ xong; " + str(exc))
+                    detail = str(exc) if isinstance(exc, AppError) else f"Không cập nhật được hồ sơ ({type(exc).__name__})."
+                    self.store.record_error(key, "info", detail)
+                    report("Tác vụ xong; " + detail)
             report("Hoàn tất")
             self.store.job(job, "completed")
         except UpdateCheckpoint as exc:
@@ -445,9 +462,15 @@ class Engine:
             report("Đã dừng sau khi bài đăng được xác nhận" if confirmed else "Đã dừng; cần kiểm tra bài vừa gửi" if submitted else str(exc))
             self.store.job(job, "uncertain" if submitted and not confirmed else "cancelled", str(exc))
         except Exception as exc:
-            message = str(exc) if isinstance(exc, AppError) else "Lỗi trình duyệt/hệ thống. Kiểm tra profile và kết quả trước khi chạy lại."
+            confirmed = "upload" in done
+            if isinstance(exc, AppError):
+                message = str(exc)
+            elif confirmed:
+                message = f"Bài đã đăng thành công; lỗi sau khi đăng ({stage}: {type(exc).__name__})."
+            else:
+                message = f"Lỗi trình duyệt/hệ thống ({stage}: {type(exc).__name__}). Kiểm tra profile và kết quả trước khi chạy lại."
             report(message)
-            self.store.job(job, "uncertain" if submitted else "failed", message)
+            self.store.job(job, "uncertain" if submitted and not confirmed else "failed", message)
         finally:
             if not yielded:
                 self.store.release_unsubmitted(job)

@@ -636,6 +636,26 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.store.db.execute("SELECT state FROM jobs WHERE id=?", (self.job,)).fetchone()[0], "update_close_wait")
         self.assertIn(self.job, [r["id"] for r in self.store.resume_jobs("")])
 
+    def test_upload_completes_when_post_upload_info_hits_browser_error(self):
+        from playwright.sync_api import Error as BrowserError
+        with patch("autotik.engine.tiktok.account_info", side_effect=BrowserError("Navigation timeout")):
+            self.engine._worker(self.account, self.job, "upload", 0)
+        self.assertEqual(self.store.db.execute("SELECT state FROM jobs WHERE id=?", (self.job,)).fetchone()[0], "completed")
+        self.assertEqual(self.store.errors()[0]["mode"], "info")
+        self.assertEqual(self.store.leases(), [])
+
+    def test_account_info_preserves_existing_user_id_and_derives_created_date(self):
+        uid = str(1623758400 << 32)
+        self.store.update(self.account["key"], info={"username": "fixture", "user_id": uid})
+        self.account = self.store.account(self.account["key"])
+        with patch("autotik.engine.tiktok.require_login"), \
+             patch("autotik.engine.tiktok.account_info", return_value={"username": "fixture", "followers": "87"}):
+            self.engine._worker(self.account, self.job, "info", 0)
+        saved = self.store.account(self.account["key"])["info"]
+        self.assertEqual(saved["user_id"], uid)
+        self.assertEqual(saved["created_date"], "15/06/2021")
+        self.assertEqual(saved["followers"], "87")
+
 
 if __name__ == "__main__":
     unittest.main()
