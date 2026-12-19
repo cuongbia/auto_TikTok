@@ -79,7 +79,9 @@ class Store:
                 self.db.execute(f"ALTER TABLE profile_creations ADD COLUMN {name} TEXT DEFAULT ''")
         # A crash must never silently release browser/proxy ownership or retry a submitted post.
         self.db.execute("UPDATE jobs SET state='interrupted',updated=CURRENT_TIMESTAMP WHERE state IN ('queued','running')")
-        self.db.execute("DELETE FROM media_claims WHERE state='reserved' AND job_id IN (SELECT id FROM jobs WHERE state='interrupted')")
+        self.db.execute("""DELETE FROM media_claims WHERE state='reserved' AND (
+            job_id IN (SELECT id FROM jobs WHERE state='interrupted')
+            OR (instr(job_id,':')>0 AND substr(job_id,1,instr(job_id,':')-1) IN (SELECT id FROM jobs WHERE state='interrupted')))""")
         self.db.execute("UPDATE media_cleanup SET state='pending' WHERE state='working'")
         self.db.execute("UPDATE profile_deletions SET state='pending' WHERE state='working'")
         if self.db.execute("INSERT OR IGNORE INTO schema_migrations(name) VALUES('error_history_v1')").rowcount:
@@ -361,7 +363,7 @@ class Store:
                 self.db.execute("UPDATE accounts SET status='Đã gỡ khóa phiên cũ' WHERE profile_id=?", (pid,))
             if job and job[0] in ("running", "queued"):
                 self.db.execute("UPDATE jobs SET state='interrupted',detail='Đã gỡ khóa phiên cũ khi lượt chạy đã dừng' WHERE id=?", (owner,))
-                self.db.execute("DELETE FROM media_claims WHERE job_id=? AND state='reserved'", (owner,))
+                self.db.execute("DELETE FROM media_claims WHERE (job_id=? OR job_id LIKE ?) AND state='reserved'", (owner, owner + ":%"))
             return True
 
     def save_session(self, profile_id, cdp, process=None):
@@ -422,7 +424,9 @@ class Store:
                 VALUES(?,?,?,?,?,?,?,?,?)""", (request, account["key"], account["account_id"], account["profile_id"],
                 account["profile_name"], settings["gpm_url"].rstrip("/"), settings.get("gpm_path", ""), settings.get("gpm_mode", "auto"), json.dumps(excluded)))
             self.db.execute("UPDATE jobs SET state='cancelled',detail='Người dùng đã xóa tài khoản' WHERE account_key=? AND state IN ('queued','update_wait')", (account["key"],))
-            self.db.execute("DELETE FROM media_claims WHERE account_key=? AND state='reserved' AND job_id IN (SELECT id FROM jobs WHERE state='cancelled')", (account["key"],))
+            self.db.execute("""DELETE FROM media_claims WHERE account_key=? AND state='reserved' AND (
+                job_id IN (SELECT id FROM jobs WHERE state='cancelled')
+                OR (instr(job_id,':')>0 AND substr(job_id,1,instr(job_id,':')-1) IN (SELECT id FROM jobs WHERE state='cancelled')))""", (account["key"],))
             self.db.execute("DELETE FROM profile_creations WHERE account_key=?", (account["key"],))
             self.db.execute("DELETE FROM accounts WHERE key=?", (account["key"],))
             self.db.execute("INSERT INTO events(account_key,message) VALUES(?,?)", (account["key"], "Đã xóa tài khoản " + account["account_id"] + "; đang dọn profile GPM"))
@@ -621,7 +625,7 @@ class Store:
 
     def release_unsubmitted(self, job_id):
         with self.guard, self.db:
-            self.db.execute("DELETE FROM media_claims WHERE job_id=? AND state='reserved'", (job_id,))
+            self.db.execute("DELETE FROM media_claims WHERE (job_id=? OR job_id LIKE ?) AND state='reserved'", (job_id, job_id + ":%"))
 
     def media_history(self):
         with self.guard:

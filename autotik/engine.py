@@ -59,6 +59,19 @@ class Control:
         self.check()
 
 
+def deep_nurture_plan(settings):
+    if settings.get("deep_nurture_default", True):
+        return [(int(settings["watch_min"]), int(settings["watch_max"])), (3, 5)]
+    posts = int(settings.get("deep_nurture_posts", 2))
+    low = int(settings.get("deep_nurture_watch_min", 3))
+    high = int(settings.get("deep_nurture_watch_max", 5))
+    if posts < 1:
+        raise AppError("Số video đăng nuôi chuyên sâu phải từ 1 trở lên.")
+    if low < 1 or high < 1 or low > high:
+        raise AppError("Số video xem tối thiểu không được lớn hơn tối đa.")
+    return [(low, high) for _ in range(posts)]
+
+
 def resources_for(account):
     resources = ["profile:" + account["profile_id"]]
     proxy = parse_proxy(account["proxy"], allow_empty=True)
@@ -298,6 +311,7 @@ class Engine:
         attempted_open = False
         keep_open = False
         submitted = False
+        unconfirmed_submit = False
         cdp = self.store.session(account["profile_id"])
         attempted_open = bool(cdp or self.store.session_process(account["profile_id"]))
         yielded = False
@@ -318,7 +332,12 @@ class Engine:
             if spec.raw:
                 gpm.verify_proxy(account["profile_id"], spec.raw)
             media_kind = "photo" if mode == "upload_photo" else self.settings["media_kind"]
-            has_actions = (mode in ("interact", "full") and "interact" not in done) or (mode in ("upload", "upload_photo", "full") and "upload" not in done)
+            deep_cycles = deep_nurture_plan(self.settings) if mode == "deep_nurture" else []
+            if mode == "deep_nurture":
+                has_actions = any(f"dn_interact_{i}" not in done or f"dn_upload_{i}" not in done
+                                  for i in range(1, len(deep_cycles) + 1))
+            else:
+                has_actions = (mode in ("interact", "full") and "interact" not in done) or (mode in ("upload", "upload_photo", "full") and "upload" not in done)
             previous_cdp = self.store.session(account["profile_id"])
             previous_process = self.store.session_process(account["profile_id"])
             if (previous_cdp or previous_process) and (gpm.cdp_state(previous_cdp, previous_process) if previous_process else gpm.cdp_state(previous_cdp)) == "closed":
@@ -381,50 +400,75 @@ class Engine:
                     stage = "session"
                     tiktok.require_login(page, self.control)
                 self.control.boundary()
-                if mode in ("interact", "full") and "interact" not in done:
-                    stage = "interact"
-                    tiktok.interact(page, self.settings, self.control, report,
-                                    progress=progress.setdefault("interaction", {}),
-                                    save_progress=lambda: self.store.checkpoint(job, progress))
-                    completed("interact")
-                self.control.boundary()
-                if mode in ("upload", "upload_photo", "full") and "upload" not in done:
-                    stage = "upload"
-                    media = self.store.job_media(job)
-                    if any(r["state"] == "submitted" for r in media):
-                        raise NeedsManual("Bài đã gửi trước cập nhật: cần xác minh kết quả, không tự đăng lại.")
-                    if media and all(r["state"] in ("confirmed", "confirmed_manual") for r in media):
-                        completed("upload")
-                    elif media:
-                        from pathlib import Path
-                        from .media import digest_file
-                        files, caption = [Path(r["path"]) for r in media], media[0]["caption"]
-                        for record, path in zip(media, files):
-                            if not path.is_file() or digest_file(path, self.control.check) != record["digest"]:
-                                raise NeedsManual("File đã chọn trước cập nhật bị đổi hoặc mất. Kiểm tra nội dung.")
-                    else:
-                        files, caption = reserve_media(self.store, account, dict(self.settings, media_kind=media_kind), job, self.control.check)
-                    def on_submit():
-                        nonlocal submitted
-                        self.store.media_state(job, "submitted")
-                        submitted = True
-                    if "upload" not in done:
-                        tiktok.upload(page, files, caption, media_kind, self.control, report, on_submit)
-                        self.store.media_state(job, "confirmed")
-                        completed("upload")
-                if mode in ("upload", "upload_photo", "full") and "upload" in done:
-                    stage = "post_settle"
-                    # Older run snapshots never opted into deleting source files.
-                    if self.settings.get("delete_video_after_post", False) and media_kind == "video":
-                        queue_posted_video_cleanup(self.store, job)
-                    elif self.settings.get("delete_photo_after_post", False) and media_kind == "photo":
-                        queue_posted_photo_cleanup(self.store, job)
-                    if "post_settle" not in done:
-                        tiktok.finish_upload(page, self.control, report,
-                                             progress.setdefault("post_settle", {}),
-                                             lambda: self.store.checkpoint(job, progress))
-                        completed("post_settle")
-                    cleanup_posted_videos(self.store, report)
+                def run_upload_step(claim_id, upload_key, settle_key, settle_progress_key, kind):
+                    nonlocal stage, submitted, unconfirmed_submit
+                    if upload_key not in done:
+                        stage = upload_key
+                        media = self.store.job_media(claim_id)
+                        if any(r["state"] == "submitted" for r in media):
+                            raise NeedsManual("Bài đã gửi trước cập nhật: cần xác minh kết quả, không tự đăng lại.")
+                        if media and all(r["state"] in ("confirmed", "confirmed_manual") for r in media):
+                            completed(upload_key)
+                        elif media:
+                            from pathlib import Path
+                            from .media import digest_file
+                            files, caption = [Path(r["path"]) for r in media], media[0]["caption"]
+                            for record, path in zip(media, files):
+                                if not path.is_file() or digest_file(path, self.control.check) != record["digest"]:
+                                    raise NeedsManual("File đã chọn trước cập nhật bị đổi hoặc mất. Kiểm tra nội dung.")
+                        else:
+                            files, caption = reserve_media(self.store, account, dict(self.settings, media_kind=kind), claim_id, self.control.check)
+                        def on_submit():
+                            nonlocal submitted, unconfirmed_submit
+                            self.store.media_state(claim_id, "submitted")
+                            submitted = True
+                            unconfirmed_submit = True
+                        if upload_key not in done:
+                            tiktok.upload(page, files, caption, kind, self.control, report, on_submit)
+                            self.store.media_state(claim_id, "confirmed")
+                            completed(upload_key)
+                            unconfirmed_submit = False
+                    if upload_key in done:
+                        stage = settle_key
+                        # Older run snapshots never opted into deleting source files.
+                        if self.settings.get("delete_video_after_post", False) and kind == "video":
+                            queue_posted_video_cleanup(self.store, claim_id)
+                        elif self.settings.get("delete_photo_after_post", False) and kind == "photo":
+                            queue_posted_photo_cleanup(self.store, claim_id)
+                        if settle_key not in done:
+                            tiktok.finish_upload(page, self.control, report,
+                                                 progress.setdefault(settle_progress_key, {}),
+                                                 lambda: self.store.checkpoint(job, progress))
+                            completed(settle_key)
+                        cleanup_posted_videos(self.store, report)
+
+                if mode == "deep_nurture":
+                    total_cycles = len(deep_cycles)
+                    for idx, (watch_low, watch_high) in enumerate(deep_cycles, 1):
+                        interact_key = f"dn_interact_{idx}"
+                        if interact_key not in done:
+                            stage = interact_key
+                            report(f"Nuôi chuyên sâu ({idx}/{total_cycles}): lướt {watch_low}–{watch_high} video")
+                            cycle_settings = dict(self.settings, watch_min=watch_low, watch_max=watch_high)
+                            tiktok.interact(page, cycle_settings, self.control, report,
+                                            progress=progress.setdefault(f"dn_interaction_{idx}", {}),
+                                            save_progress=lambda: self.store.checkpoint(job, progress))
+                            completed(interact_key)
+                        self.control.boundary()
+                        report(f"Nuôi chuyên sâu ({idx}/{total_cycles}): đăng bài")
+                        run_upload_step(f"{job}:p{idx}", f"dn_upload_{idx}", f"dn_settle_{idx}",
+                                        f"dn_settle_{idx}", media_kind)
+                        self.control.boundary()
+                else:
+                    if mode in ("interact", "full") and "interact" not in done:
+                        stage = "interact"
+                        tiktok.interact(page, self.settings, self.control, report,
+                                        progress=progress.setdefault("interaction", {}),
+                                        save_progress=lambda: self.store.checkpoint(job, progress))
+                        completed("interact")
+                    self.control.boundary()
+                    if mode in ("upload", "upload_photo", "full"):
+                        run_upload_step(job, "upload", "post_settle", "post_settle", media_kind)
                 self.control.boundary()
                 stage = "info"
                 try:
@@ -461,19 +505,19 @@ class Engine:
             report(message)
             self.store.job(job, "needs_manual", message)
         except Cancelled as exc:
-            confirmed = "upload" in done
-            report("Đã dừng sau khi bài đăng được xác nhận" if confirmed else "Đã dừng; cần kiểm tra bài vừa gửi" if submitted else str(exc))
-            self.store.job(job, "uncertain" if submitted and not confirmed else "cancelled", str(exc))
+            any_confirmed = ("upload" in done) or any(s.startswith("dn_upload_") for s in done)
+            report("Đã dừng; cần kiểm tra bài vừa gửi" if unconfirmed_submit else "Đã dừng sau khi bài đăng được xác nhận" if any_confirmed else str(exc))
+            self.store.job(job, "uncertain" if unconfirmed_submit else "cancelled", str(exc))
         except Exception as exc:
-            confirmed = "upload" in done
+            any_confirmed = ("upload" in done) or any(s.startswith("dn_upload_") for s in done)
             if isinstance(exc, AppError):
                 message = str(exc)
-            elif confirmed:
+            elif any_confirmed and not unconfirmed_submit:
                 message = f"Bài đã đăng thành công; lỗi sau khi đăng ({stage}: {type(exc).__name__})."
             else:
                 message = f"Lỗi trình duyệt/hệ thống ({stage}: {type(exc).__name__}). Kiểm tra profile và kết quả trước khi chạy lại."
             report(message)
-            self.store.job(job, "uncertain" if submitted and not confirmed else "failed", message)
+            self.store.job(job, "uncertain" if unconfirmed_submit else "failed", message)
         finally:
             if not yielded:
                 self.store.release_unsubmitted(job)

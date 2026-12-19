@@ -58,7 +58,8 @@ class LoadingSpinner(QWidget):
         painter.setPen(QPen(self.palette().color(QPalette.Highlight), 3))
         painter.drawArc(self.rect().adjusted(3, 3, -3, -3), -self.angle * 16, 260 * 16)
 
-WORKFLOWS = {"full": "Toàn bộ quy trình", "interact": "Xem và tương tác", "upload": "Đăng bài", "upload_photo": "Đăng ảnh"}
+WORKFLOWS = {"full": "Toàn bộ quy trình", "interact": "Xem và tương tác", "upload": "Đăng bài",
+             "upload_photo": "Đăng ảnh", "deep_nurture": "Nuôi nick chuyên sâu"}
 
 
 class ProfileButtonDelegate(QStyledItemDelegate):
@@ -657,6 +658,7 @@ class MainWindow(QMainWindow):
         self.run_mode.addItem("Đăng Ảnh", "upload_photo")
         self.run_mode.addItem("Xem Và Tương Tác", "interact")
         self.run_mode.addItem("Đăng Nhập Tự Động", "login")
+        self.run_mode.addItem("Nuôi Nick Chuyên Sâu", "deep_nurture")
         self.run_button = button("Chạy đã chọn", self.start_selected, "primary")
         self.pause_button = button("Tạm dừng", self.pause)
         self.stop_button = button("Dừng", self.stop, "danger")
@@ -981,6 +983,19 @@ class MainWindow(QMainWindow):
         form.addRow("Bình luận tối đa mỗi lượt", self.input("comment_max", "spin", minimum=0, maximum=100))
         form.addRow("Mẫu bình luận (mỗi dòng một câu)", self.input("comments", "text"))
         left.addWidget(group)
+        group, form = self.form_group("Nuôi nick chuyên sâu")
+        dn_default = self.input("deep_nurture_default", "check")
+        dn_default.setText("Mặc định (lướt → đăng 1 bài → lướt tiếp 3–5 video → đăng 1 bài)")
+        dn_posts = self.input("deep_nurture_posts", "spin", minimum=1, maximum=20)
+        dn_watch_min = self.input("deep_nurture_watch_min", "spin", minimum=1, maximum=100)
+        dn_watch_max = self.input("deep_nurture_watch_max", "spin", minimum=1, maximum=100)
+        form.addRow("Kịch bản mặc định", dn_default)
+        form.addRow("Số video đăng mỗi lượt", dn_posts)
+        form.addRow("Số video xem tối thiểu mỗi lần", dn_watch_min)
+        form.addRow("Số video xem tối đa mỗi lần", dn_watch_max)
+        self.deep_nurture_summary = label("", "subtitle")
+        form.addRow(self.deep_nurture_summary)
+        left.addWidget(group)
         body.addLayout(left, 1)
         side = QFrame()
         side.setProperty("role", "card")
@@ -1000,7 +1015,8 @@ class MainWindow(QMainWindow):
         side_layout.addStretch()
         body.addWidget(side)
         layout.addLayout(body)
-        for key in ("watch_min", "watch_max", "like_percent", "comment_percent", "like_enabled", "comment_enabled"):
+        for key in ("watch_min", "watch_max", "like_percent", "comment_percent", "like_enabled", "comment_enabled",
+                    "deep_nurture_default", "deep_nurture_posts", "deep_nurture_watch_min", "deep_nurture_watch_max"):
             widget = self.inputs[key][1]
             getattr(widget, "valueChanged", getattr(widget, "toggled", None)).connect(self.update_steps)
         self.update_steps()
@@ -1013,6 +1029,16 @@ class MainWindow(QMainWindow):
         like = f"tim {value('like_percent').value()}%" if value("like_enabled").isChecked() else "tắt tim"
         comment = f"bình luận {value('comment_percent').value()}%" if value("comment_enabled").isChecked() else "tắt bình luận"
         self.step_labels[2].setText(f"{value('watch_min').value()}–{value('watch_max').value()} video · {like} · {comment}")
+        use_default = value("deep_nurture_default").isChecked()
+        for key in ("deep_nurture_posts", "deep_nurture_watch_min", "deep_nurture_watch_max"):
+            value(key).setEnabled(not use_default)
+        if use_default:
+            self.deep_nurture_summary.setText(
+                f"Đang dùng mặc định: lướt {value('watch_min').value()}–{value('watch_max').value()} video → đăng 1 bài → lướt 3–5 video → đăng 1 bài.")
+        else:
+            self.deep_nurture_summary.setText(
+                f"Tùy chỉnh: đăng {value('deep_nurture_posts').value()} bài, trước mỗi bài lướt ngẫu nhiên "
+                f"{value('deep_nurture_watch_min').value()}–{value('deep_nurture_watch_max').value()} video.")
 
     def browse_field(self, key, file=False):
         holder = QWidget()
@@ -1175,7 +1201,8 @@ class MainWindow(QMainWindow):
                 value = widget.text().strip() if key != "caption" else widget.text()
             result[key] = value
         if (result["watch_min"] > result["watch_max"] or result["watch_seconds_min"] > result["watch_seconds_max"]
-                or result["photo_min"] > result["photo_max"]):
+                or result["photo_min"] > result["photo_max"]
+                or result["deep_nurture_watch_min"] > result["deep_nurture_watch_max"]):
             raise AppError("Giá trị tối thiểu không được lớn hơn tối đa.")
         result["photo_count"] = result["photo_min"]
         GPM(result)  # Validate URL before saving.
@@ -1584,7 +1611,7 @@ class MainWindow(QMainWindow):
             accounts = accounts if accounts is not None else self.selected()
             if not self.save_settings(quiet=True):
                 return
-            if mode in ("full", "interact", "upload", "upload_photo", "assigned"):
+            if mode in ("full", "interact", "upload", "upload_photo", "deep_nurture", "assigned"):
                 for a in accounts:
                     spec = parse_proxy(a["proxy"], allow_empty=True)
                     if not spec.raw or not spec.rotate_url:
@@ -1716,7 +1743,7 @@ class MainWindow(QMainWindow):
         self.history_ids = ids
         self.history_label.setText("500 lỗi gần nhất" if len(ids) == 500 else
                                    f"Lịch sử lỗi ({len(ids)})" if ids else "Chưa ghi nhận lỗi")
-        modes = {"upload": "Đăng bài", "upload_photo": "Đăng ảnh", "login": "Đăng nhập", "interact": "Tương tác", "rotate": "Xoay proxy",
+        modes = {"upload": "Đăng bài", "upload_photo": "Đăng ảnh", "deep_nurture": "Nuôi chuyên sâu", "login": "Đăng nhập", "interact": "Tương tác", "rotate": "Xoay proxy",
                  "full": "Toàn bộ", "info": "Lấy thông tin", "app": "Ứng dụng",
                  "cleanup": "Dọn video", "delete": "Xóa profile", "close": "Đóng Chrome",
                  "manual": "Thủ công"}

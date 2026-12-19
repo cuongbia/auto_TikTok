@@ -701,6 +701,57 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(seen_kinds, ["photo"])
         self.assertEqual(self.store.db.execute("SELECT state FROM jobs WHERE id=?", (self.job,)).fetchone()[0], "completed")
 
+    def test_deep_nurture_default_mode_runs_two_cycles_and_counts_two_videos(self):
+        media_dir = Path(self.temp.name) / "dn_default"
+        media_dir.mkdir()
+        (media_dir / "v1.mp4").write_bytes(b"video-one")
+        (media_dir / "v2.mp4").write_bytes(b"video-two")
+        self.engine.settings.update(media_dir=str(media_dir), media_kind="video",
+                                    watch_min=5, watch_max=10, deep_nurture_default=True)
+        steps = []
+        def track_interact(page, settings, control, report, **kwargs):
+            steps.append(("interact", settings["watch_min"], settings["watch_max"]))
+        def track_upload(page, files, caption, kind, control, report, on_submit):
+            steps.append(("upload", files[0].name, kind))
+            on_submit()
+        from autotik.media import reserve_media as real_reserve
+        with patch("autotik.engine.reserve_media", side_effect=real_reserve), \
+             patch("autotik.engine.tiktok.interact", side_effect=track_interact), \
+             patch("autotik.engine.tiktok.upload", side_effect=track_upload):
+            self.engine._worker(self.account, self.job, "deep_nurture", 0)
+        self.assertEqual(steps[0], ("interact", 5, 10))
+        self.assertEqual(steps[1][0], "upload")
+        self.assertEqual(steps[2], ("interact", 3, 5))
+        self.assertEqual(steps[3][0], "upload")
+        self.assertNotEqual(steps[1][1], steps[3][1])
+        self.assertNotIn("login", self.order)
+        self.assertEqual(self.store.publication_counts()[self.account["key"]]["videos_today"], 2)
+        self.assertEqual(self.store.db.execute("SELECT state FROM jobs WHERE id=?", (self.job,)).fetchone()[0], "completed")
+
+    def test_deep_nurture_custom_mode_runs_n_posts_with_custom_watch_range(self):
+        media_dir = Path(self.temp.name) / "dn_custom"
+        media_dir.mkdir()
+        for i in range(3):
+            (media_dir / f"v{i}.mp4").write_bytes(f"custom-video-{i}".encode())
+        self.engine.settings.update(media_dir=str(media_dir), media_kind="video",
+                                    deep_nurture_default=False, deep_nurture_posts=3,
+                                    deep_nurture_watch_min=2, deep_nurture_watch_max=6)
+        ranges, uploads = [], []
+        def track_interact(page, settings, control, report, **kwargs):
+            ranges.append((settings["watch_min"], settings["watch_max"]))
+        def track_upload(page, files, caption, kind, control, report, on_submit):
+            uploads.append(files[0].name)
+            on_submit()
+        from autotik.media import reserve_media as real_reserve
+        with patch("autotik.engine.reserve_media", side_effect=real_reserve), \
+             patch("autotik.engine.tiktok.interact", side_effect=track_interact), \
+             patch("autotik.engine.tiktok.upload", side_effect=track_upload):
+            self.engine._worker(self.account, self.job, "deep_nurture", 0)
+        self.assertEqual(ranges, [(2, 6), (2, 6), (2, 6)])
+        self.assertEqual(len(set(uploads)), 3)
+        self.assertEqual(self.store.publication_counts()[self.account["key"]]["videos_today"], 3)
+        self.assertEqual(self.store.leases(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -200,7 +200,7 @@ class AccountUITests(unittest.TestCase):
             engine = factory.return_value
             engine.running = False
             engine.progress = {}
-            for i, mode in enumerate(("upload", "upload_photo", "interact", "login"), 1):
+            for i, mode in enumerate(("upload", "upload_photo", "interact", "login", "deep_nurture"), 1):
                 w.run_mode.setCurrentIndex(i)
                 w.run_button.click()
                 accounts, launched = engine.start.call_args.args
@@ -215,7 +215,7 @@ class AccountUITests(unittest.TestCase):
                 self.assertTrue(w.run_mode.isEnabled())
                 self.assertIsNone(w.run_mode.currentData())
                 self.assertEqual(len(w.selected()), 3)
-            self.assertEqual(engine.start.call_count, 4)
+            self.assertEqual(engine.start.call_count, 5)
             self.assertTrue(all(a["workflow"] == "full" for a in self.store.accounts()))
         w.engine = None
 
@@ -243,6 +243,27 @@ class AccountUITests(unittest.TestCase):
         self.assertTrue(w.save_settings())
         saved = self.store.settings()
         self.assertEqual((saved["caption_enabled"], saved["hashtags_enabled"]), (False, False))
+
+    def test_deep_nurture_toggle_enables_custom_fields_and_validates(self):
+        w = self.window
+        self.assertTrue(w.inputs["deep_nurture_default"][1].isChecked())
+        for key in ("deep_nurture_posts", "deep_nurture_watch_min", "deep_nurture_watch_max"):
+            self.assertFalse(w.inputs[key][1].isEnabled())
+        w.inputs["deep_nurture_default"][1].setChecked(False)
+        for key in ("deep_nurture_posts", "deep_nurture_watch_min", "deep_nurture_watch_max"):
+            self.assertTrue(w.inputs[key][1].isEnabled())
+        w.inputs["deep_nurture_watch_min"][1].setValue(7)
+        w.inputs["deep_nurture_watch_max"][1].setValue(4)
+        with patch.object(QMessageBox, "warning") as warn:
+            self.assertFalse(w.save_settings())
+            self.assertTrue(warn.called)
+        w.inputs["deep_nurture_posts"][1].setValue(3)
+        w.inputs["deep_nurture_watch_min"][1].setValue(2)
+        w.inputs["deep_nurture_watch_max"][1].setValue(6)
+        self.assertTrue(w.save_settings())
+        saved = self.store.settings()
+        self.assertEqual((saved["deep_nurture_default"], saved["deep_nurture_posts"],
+                          saved["deep_nurture_watch_min"], saved["deep_nurture_watch_max"]), (False, 3, 2, 6))
 
     def test_selected_count_keeps_hidden_checked_accounts_in_queue(self):
         self.window.select_all(True)

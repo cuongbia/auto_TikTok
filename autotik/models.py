@@ -122,6 +122,8 @@ DEFAULT_SETTINGS = {
     "threads": 3, "gpm_url": "http://127.0.0.1:19995", "gpm_mode": "auto",
     "gpm_path": "", "browser_version": "", "mail_api_key": "",
     "watch_min": 5, "watch_max": 10, "watch_seconds_min": 8, "watch_seconds_max": 20,
+    "deep_nurture_default": True, "deep_nurture_posts": 2,
+    "deep_nurture_watch_min": 3, "deep_nurture_watch_max": 5,
     "like_enabled": True, "like_percent": 30, "comment_enabled": True,
     "comment_percent": 10, "comment_max": 2, "comments": "",
     "media_dir": "", "photo_dir": "", "media_kind": "video", "caption_mode": "manual",
