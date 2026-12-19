@@ -68,15 +68,21 @@ def login(page, account, settings, control, report):
 
 
 def require_login(page, control):
-    page.goto(HOME_URL, wait_until="domcontentloaded", timeout=45000)
-    if not wait_for(page, lambda: logged_in(page), control, 10):
+    try:
+        page.goto(HOME_URL, wait_until="commit", timeout=60000)
+    except BrowserError:
+        raise NeedsManual("TikTok không phản hồi kịp khi kiểm tra đăng nhập. Kiểm tra mạng hoặc proxy.") from None
+    if not wait_for(page, lambda: logged_in(page), control, 20):
         raise NeedsManual("Tài khoản chưa đăng nhập. Chạy đăng nhập tự động hoặc thủ công trước.")
 
 
 def interact(page, settings, control, report, progress=None, save_progress=None):
     progress = progress if progress is not None else {}
     save_progress = save_progress or (lambda: None)
-    page.goto(HOME_URL, wait_until="domcontentloaded", timeout=45000)
+    try:
+        page.goto(HOME_URL, wait_until="commit", timeout=60000)
+    except BrowserError:
+        raise NeedsManual("TikTok không phản hồi kịp khi mở bảng tin For You. Kiểm tra mạng hoặc proxy.") from None
     control.wait(3)
     watched, likes, comments = progress.get("watched", 0), progress.get("likes", 0), progress.get("comments", 0)
     used_comments = set(progress.get("used_comments", []))

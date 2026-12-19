@@ -214,6 +214,29 @@ def authenticated(page):
     return web.logged_in(page) or (session_cookie(page) and "/login" not in path and "2sv" not in path)
 
 
+def _goto(page, url, timeout=60000):
+    try:
+        page.goto(url, wait_until="commit", timeout=timeout)
+    except BrowserError:
+        raise NeedsManual("TikTok không phản hồi kịp (quá thời gian tải trang). Kiểm tra mạng hoặc proxy.") from None
+
+
+def _page_username(page):
+    match = re.search(r"/@([^/?&#]+)", page.url or "")
+    if match:
+        return match.group(1)
+    anchor = web.visible(page, ["a[data-e2e='nav-profile']", "a[data-e2e='profile-anchor']",
+                                "a[href^='/@'][aria-label='Profile']"])
+    if anchor:
+        try:
+            match = re.search(r"/@([^/?&#]+)", anchor.get_attribute("href") or "")
+            if match:
+                return match.group(1)
+        except BrowserError:
+            pass
+    return ""
+
+
 def profile_identity(page, control, report, settle):
     if settle:
         remaining = random.randint(*LOGIN_SETTLE_RANGE)
@@ -222,33 +245,41 @@ def profile_identity(page, control, report, settle):
             step = min(5, remaining)
             control.wait(step)
             remaining -= step
+    if not settle:
+        existing = _page_username(page)
+        if existing:
+            report("[100%] Đã có phiên đăng nhập sẵn")
+            return {"username": existing}
     report("[95%] Vào /profile để lấy đúng TikTok ID")
-    page.goto(PROFILE_URL, wait_until="domcontentloaded", timeout=25000)
-    control.wait(3)
+    try:
+        _goto(page, PROFILE_URL, timeout=45000)
+    except NeedsManual:
+        if not settle and authenticated(page):
+            report("[100%] Đã có phiên đăng nhập; bỏ qua tải /profile chậm")
+            return {}
+        raise
+    web.wait_for(page, lambda: bool(_page_username(page)) or "/login" in urlsplit(page.url).path.lower()
+                 or "2sv" in page.url or email_method(page) or otp_boxes(page), control, 15)
+    control.wait(2)
     web.challenge(page)
     if "/login" in urlsplit(page.url).path.lower() or "2sv" in page.url or email_method(page) or otp_boxes(page):
         raise NeedsManual("TikTok yêu cầu đăng nhập lại khi mở /profile; giữ profile để kiểm tra.")
-    match = re.search(r"/@([^/?&#]+)", page.url)
-    if not match:
-        anchor = web.visible(page, ["a[data-e2e='nav-profile']", "a[data-e2e='profile-anchor']",
-                                    "a[href^='/@'][aria-label='Profile']"])
-        if anchor:
-            match = re.search(r"/@([^/?&#]+)", anchor.get_attribute("href") or "")
+    username = _page_username(page)
     report("[100%] Đã đăng nhập và kiểm tra trang cá nhân")
-    return {"username": match.group(1)} if match else {}
+    return {"username": username} if username else {}
 
 
 def login(page, account, settings, control, report, provider_factory):
     report("[30%] Mở trang đăng nhập email/mật khẩu TikTok")
-    page.goto(web.LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
-    if web.wait_for(page, lambda: authenticated(page) or web.visible(page, ["input[type='password']"]), control, 15) and authenticated(page):
+    _goto(page, web.LOGIN_URL, timeout=60000)
+    if web.wait_for(page, lambda: authenticated(page) or web.visible(page, ["input[type='password']"]), control, 30) and authenticated(page):
         return profile_identity(page, control, report, settle=False)
     password = web.visible(page, ["input[type='password']"])
     if not password:
         method = web.visible(page, ["text=/Sử dụng số điện thoại.*email/i", "text=/Use phone.*email/i",
                                    "a:has-text('Email / Username')", "a:has-text('Email/Tên người dùng')"])
         if method:
-            method.click()
+            _click_control(method)
         password = web.wait_for(page, lambda: web.visible(page, ["input[type='password']"]), control, 15)
     username = web.visible(page, ["input[name='username']", "input[type='email']", "input[placeholder*='Email']",
                                  "input[placeholder*='tên người dùng']", "input[placeholder*='username']"])
@@ -273,7 +304,8 @@ def login(page, account, settings, control, report, provider_factory):
     if submit:
         if not submit.is_enabled():
             raise NeedsManual("Nút đăng nhập chưa sẵn sàng; giữ profile để kiểm tra.")
-        submit.click()
+        if not _click_control(submit):
+            password.press("Enter")
     else:
         password.press("Enter")
     control.wait(4)
@@ -290,7 +322,8 @@ def login(page, account, settings, control, report, provider_factory):
     if method:
         baseline = provider.baseline(control)
         report("[60%] Popup xác minh: chọn Email")
-        method.click()
+        if not _click_control(method):
+            raise NeedsManual("Không bấm được chọn phương thức Email; giữ profile để kiểm tra.")
     boxes = web.wait_for(page, lambda: otp_boxes(page), control, 15)
     if not boxes or provider is None:
         raise NeedsManual("Chưa có form OTP hoặc mốc thư mới; giữ profile để kiểm tra.")

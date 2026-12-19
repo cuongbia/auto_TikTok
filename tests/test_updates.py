@@ -256,17 +256,18 @@ class ResumeTests(unittest.TestCase):
         gpm.start.return_value = "http://127.0.0.1:12345"
         self.engine.control.wait = lambda s: None
         with patch("autotik.engine.GPM", return_value=gpm), patch("autotik.engine.sync_playwright", return_value=playwright), \
-             patch("autotik.engine.rotate_proxy"), patch("autotik.engine.tiktok.login", side_effect=lambda *a: self.engine.prepare_update()) as login, \
-             patch("autotik.engine.tiktok.require_login"), patch("autotik.engine.tiktok.interact") as interaction, \
+             patch("autotik.engine.rotate_proxy"), patch("autotik.engine.tiktok.login") as login, \
+             patch("autotik.engine.tiktok.require_login"), \
+             patch("autotik.engine.tiktok.interact", side_effect=lambda *a, **kw: self.engine.prepare_update()) as interaction, \
              patch("autotik.engine.reserve_media", return_value=([Path("fixture.mp4")], "caption")), \
              patch("autotik.engine.tiktok.upload") as upload, patch("autotik.engine.tiktok.account_info", return_value={}):
             self.engine._worker(self.account, self.job, "full", 0)
-            self.assertEqual(self.store.checkpoint(self.job)["done"], ["login"])
+            self.assertEqual(self.store.checkpoint(self.job)["done"], ["interact"])
             self.assertEqual(self.store.resume_jobs(self.engine.run_id)[0]["id"], self.job)
             self.engine.control = Control()
             self.engine.control.wait = lambda s: None
             self.engine._worker(self.account, self.job, "full", 0)
-            self.assertEqual(login.call_count, 1)
+            self.assertEqual(login.call_count, 0)
             self.assertEqual(interaction.call_count, 1)
             self.assertEqual(upload.call_count, 1)
 

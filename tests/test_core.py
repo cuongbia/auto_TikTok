@@ -558,6 +558,7 @@ class WorkerTests(unittest.TestCase):
             patch("autotik.browser.browser_socket", side_effect=lambda endpoint: endpoint),
             patch("autotik.engine.rotate_proxy", side_effect=lambda *args: self.order.append("rotate")),
             patch("autotik.engine.tiktok.login", side_effect=lambda *args: self.order.append("login")),
+            patch("autotik.engine.tiktok.require_login"),
             patch("autotik.engine.tiktok.interact", side_effect=lambda *args, **kwargs: self.order.append("interact")),
             patch("autotik.engine.tiktok.account_info", return_value={"username": "fixture"}),
             patch("autotik.engine.reserve_media", return_value=([Path("fixture.mp4")], "caption")),
@@ -580,7 +581,8 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.order[:2], ["verify", "rotate"])
         self.assertEqual(self.order[2][0], "wait")
         self.assertTrue(5 <= self.order[2][1] <= 10)
-        self.assertEqual(self.order[3:], ["open", "login", "interact", "upload", "settle", "close"])
+        self.assertEqual(self.order[3:], ["open", "interact", "upload", "settle", "close"])
+        self.assertNotIn("login", self.order)
         self.assertEqual(self.store.leases(), [])
         self.assertIsNone(self.store.session("profile1"))
 

@@ -369,7 +369,7 @@ class Engine:
                     report("Đăng nhập thủ công: profile đang mở, proxy được giữ")
                     self.store.job(job, "manual", "Đóng profile từ app sau khi đăng nhập xong")
                     return
-                if mode in ("login", "full") and "login" not in done:
+                if mode == "login" and "login" not in done:
                     stage = "login"
                     identity = tiktok.login(page, account, self.settings, self.control, report)
                     if isinstance(identity, dict) and identity.get("username"):

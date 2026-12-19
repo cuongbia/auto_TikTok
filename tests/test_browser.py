@@ -342,6 +342,19 @@ class BrowserTests(unittest.TestCase):
             tiktok.login(self.page, {"email": "x@example.com"}, DEFAULT_SETTINGS, self.control, lambda text: None)
             provider.assert_not_called()
 
+    def test_existing_session_survives_slow_profile_timeout(self):
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+        self.context.unroute("**/*")
+        self.context.route("**/*", lambda route: route.fulfill(body="<a data-e2e='nav-profile'>Profile</a>", content_type="text/html"))
+        real_goto = self.page.goto
+        def flaky_goto(url, **kwargs):
+            if "/profile" in url:
+                raise BrowserTimeout("Timeout 45000ms exceeded.")
+            return real_goto(url, **kwargs)
+        with patch.object(self.page, "goto", side_effect=flaky_goto):
+            result = tiktok.login(self.page, {"email": "x@1mailapi.com"}, DEFAULT_SETTINGS, self.control, lambda _: None)
+        self.assertEqual(result, {})
+
     def test_otp_without_key_points_to_settings_instead_of_generic_form_error(self):
         self.login_html = """<input name='username'><input type='password'>
         <button type='submit' onclick="document.body.innerHTML='&lt;input name=code&gt;'">Log in</button>"""

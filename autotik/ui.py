@@ -960,7 +960,7 @@ class MainWindow(QMainWindow):
         return bar
 
     def workflow_page(self, layout):
-        layout.addWidget(label("Mỗi profile chạy lần lượt: đăng nhập, xem và tương tác, đăng bài, cập nhật thông tin.", "subtitle"))
+        layout.addWidget(label("Toàn bộ quy trình chạy lần lượt: kiểm tra phiên đăng nhập, xem và tương tác, đăng bài, cập nhật thông tin (không chạy đăng nhập tự động).", "subtitle"))
         body = QHBoxLayout()
         body.setSpacing(14)
         left = QVBoxLayout()
@@ -991,7 +991,7 @@ class MainWindow(QMainWindow):
         side_layout.addWidget(label("Thứ tự chạy mỗi profile", "section"))
         self.step_labels = []
         for number, (title, hint) in enumerate([("Mở profile & proxy", "Gọi link xoay, chờ 5–10 giây"),
-                ("Đăng nhập", "Email và mật khẩu đã lưu"), ("Xem & tương tác", ""),
+                ("Kiểm tra phiên đăng nhập", "Dùng phiên sẵn có; không chạy đăng nhập tự động"), ("Xem & tương tác", ""),
                 ("Đăng bài", "Lấy nội dung từ thư mục đăng"), ("Cập nhật thông tin", "Follower, following, tim")], 1):
             side_layout.addWidget(label(f"{number}. {title}", "section"))
             hint_label = label(hint, "subtitle")

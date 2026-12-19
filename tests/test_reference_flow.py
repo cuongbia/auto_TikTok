@@ -239,7 +239,7 @@ class PostWaitResumeTests(unittest.TestCase):
                 engine._worker(account, job, "full", 0)
                 self.assertEqual(video.exists(), delete_setting is not True)
                 self.assertEqual(post.call_count, 1)
-                self.assertEqual(login.call_count, 1)
+                self.assertEqual(login.call_count, 0)
                 self.assertEqual(store.db.execute("SELECT state FROM jobs WHERE id=?", (job,)).fetchone()[0], "completed")
                 self.assertEqual(store.db.execute("SELECT COUNT(*) FROM media_cleanup_requests").fetchone()[0], 1 if delete_setting else 0)
             store.close()
