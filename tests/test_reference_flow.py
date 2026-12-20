@@ -219,7 +219,8 @@ class PostWaitResumeTests(unittest.TestCase):
             with patch("autotik.engine.GPM", return_value=gpm), patch("autotik.engine.sync_playwright"), \
                  patch("autotik.engine.connect_ready", return_value=browser), patch("autotik.engine.rotate_proxy"), \
                  patch("autotik.engine.tiktok.login", return_value={"username": "fixture"}) as login, \
-                 patch("autotik.engine.tiktok.require_login"), patch("autotik.engine.tiktok.interact"), \
+                 patch("autotik.engine.tiktok.require_login"), patch("autotik.engine.tiktok.ensure_public_account", return_value=False), \
+                 patch("autotik.engine.tiktok.interact"), \
                  patch("autotik.engine.tiktok.upload", side_effect=upload) as post, \
                  patch("autotik.engine.tiktok.account_info", return_value={"username": "fixture"}), \
                  patch("autotik.media.time.time", side_effect=lambda: clock[0]):

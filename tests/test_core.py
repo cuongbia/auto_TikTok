@@ -559,6 +559,7 @@ class WorkerTests(unittest.TestCase):
             patch("autotik.engine.rotate_proxy", side_effect=lambda *args: self.order.append("rotate")),
             patch("autotik.engine.tiktok.login", side_effect=lambda *args: self.order.append("login")),
             patch("autotik.engine.tiktok.require_login"),
+            patch("autotik.engine.tiktok.ensure_public_account", return_value=False),
             patch("autotik.engine.tiktok.interact", side_effect=lambda *args, **kwargs: self.order.append("interact")),
             patch("autotik.engine.tiktok.account_info", return_value={"username": "fixture"}),
             patch("autotik.engine.reserve_media", return_value=([Path("fixture.mp4")], "caption")),
@@ -751,6 +752,37 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(len(set(uploads)), 3)
         self.assertEqual(self.store.publication_counts()[self.account["key"]]["videos_today"], 3)
         self.assertEqual(self.store.leases(), [])
+
+    def test_privacy_check_runs_for_all_non_login_modes_and_skips_login_and_manual(self):
+        key = self.account["key"]
+        for mode, expect_check in (
+            ("login", False),
+            ("manual", False),
+            ("info", True),
+            ("interact", True),
+            ("upload", True),
+            ("upload_photo", True),
+            ("full", True),
+            ("deep_nurture", True),
+        ):
+            with self.subTest(mode=mode):
+                self.store.update(key, info={"username": "fixture", "is_private": True})
+                account = self.store.account(key)
+                job = self.store.new_job(key, mode)
+                self.store.release(self.job)
+                self.store.acquire(resources_for(account), job)
+                self.job = job
+                with patch("autotik.engine.tiktok.ensure_public_account", return_value=False) as ensure_pub:
+                    self.engine._worker(account, job, mode, 0)
+                if expect_check:
+                    ensure_pub.assert_called_once()
+                    self.assertFalse(self.store.account(key)["info"]["is_private"])
+                else:
+                    ensure_pub.assert_not_called()
+                    self.assertTrue(self.store.account(key)["info"]["is_private"])
+                if mode == "manual":
+                    self.store.remove_session(account["profile_id"])
+                    self.store.release(job)
 
 
 if __name__ == "__main__":

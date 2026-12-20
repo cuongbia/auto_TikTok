@@ -40,6 +40,8 @@ class BrowserTests(unittest.TestCase):
         self.page = self.context.new_page()
         self.context.route("**/*", lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=self.html(route.request.url)))
         self.login_html = "<html><body>Logged out</body></html>"
+        self.profile_html = "<a data-e2e='nav-profile' href='/@fixture_user'>Profile</a>"
+        self.setting_html = ""
         self.upload_html = ""
         self.frame_html = ""
         self.control = Control()
@@ -59,8 +61,10 @@ class BrowserTests(unittest.TestCase):
             return self.login_html
         if "/tiktokstudio/upload" in url:
             return self.upload_html
-        if "/profile" in url:
-            return "<a data-e2e='nav-profile' href='/@fixture_user'>Profile</a>"
+        if "/setting" in url:
+            return self.setting_html
+        if "/profile" in url or "/@" in url:
+            return self.profile_html
         return "<html><body>Logged out</body></html>"
 
     def test_reference_email_method_split_otp_next_and_profile(self):
@@ -553,6 +557,77 @@ class BrowserTests(unittest.TestCase):
                 file.write_bytes(b"local fixture")
             tiktok.upload(self.page, files, "Bo anh #vn", "photo", self.control, lambda text: None, lambda: None)
             self.assertEqual(self.page.locator("input[type=file]").evaluate("e=>e.files.length"), 3)
+
+    def test_login_without_form_falls_back_to_profile_for_logged_in_session(self):
+        self.login_html = "<html><body><div>Redirecting feed without password form</div></body></html>"
+        self.profile_html = "<a data-e2e='nav-profile' href='/@already_signed_in'>Profile</a>"
+        logs = []
+        account = dict(parse_account("id|fixture@1mailapi.com|pass").__dict__)
+        result = tiktok.login(self.page, account, DEFAULT_SETTINGS, self.control, logs.append)
+        self.assertEqual(result["username"], "already_signed_in")
+        self.assertTrue(any("/profile" in entry for entry in logs))
+
+        self.profile_html = "<html><body><input type='password'><button>Log in</button></body></html>"
+        with self.assertRaises(NeedsManual):
+            tiktok.login(self.page, account, DEFAULT_SETTINGS, self.control, lambda _: None)
+
+    def test_account_info_extracts_private_and_public_status(self):
+        self.profile_html = """<html><body>
+        <a data-e2e='nav-profile' href='/@priv_user'>Profile</a>
+        <script id='__UNIVERSAL_DATA_FOR_REHYDRATION__' type='application/json'>
+        {"__DEFAULT_SCOPE__":{"webapp.user-detail":{"userInfo":{"user":{"id":"7000000000000000000","uniqueId":"priv_user","nickname":"Priv","secret":true},"stats":{"followerCount":12,"followingCount":3,"heartCount":45}}}}}
+        </script></body></html>"""
+        self.page.goto("https://www.tiktok.com/@priv_user")
+        info = tiktok.account_info(self.page, self.control)
+        self.assertTrue(info["is_private"])
+        self.assertEqual(info["followers"], 12)
+
+        self.profile_html = """<html><body>
+        <script id='__UNIVERSAL_DATA_FOR_REHYDRATION__' type='application/json'>
+        {"__DEFAULT_SCOPE__":{"webapp.user-detail":{"userInfo":{"user":{"id":"7000000000000000001","uniqueId":"pub_user","nickname":"Pub","privateAccount":false},"stats":{"followerCount":5}}}}}
+        </script></body></html>"""
+        self.page.goto("https://www.tiktok.com/@pub_user")
+        info = tiktok.account_info(self.page, self.control)
+        self.assertFalse(info["is_private"])
+
+    def test_ensure_public_account_waits_for_slow_private_toggle_and_turns_it_off(self):
+        self.timeout_patch.stop()
+        self.setting_html = """<html><body>
+        <section><h2>Quản lý tài khoản</h2><div><span>Xóa tài khoản</span><button>Xóa</button></div></section>
+        <section id='privacy'><h2>Quyền riêng tư</h2><div id='slot'>Đang tải cài đặt...</div></section>
+        <div id='confirmModal' role='dialog' hidden>
+            <p>Chuyển sang tài khoản công khai?</p>
+            <button onclick="window.cancelled=true">Hủy</button>
+            <button onclick="document.getElementById('privToggle').setAttribute('aria-checked','false');confirmModal.hidden=true;window.confirmed=true;">Xác nhận</button>
+        </div>
+        <script>
+        setTimeout(() => {
+            document.getElementById('slot').innerHTML = `
+              <div class='setting-row'>
+                <span>Tài khoản riêng tư</span>
+                <div id='privToggle' role='switch' aria-checked='true' style='width:44px;height:24px;display:inline-block'
+                     onclick="document.getElementById('confirmModal').hidden=false"></div>
+              </div>`;
+        }, 500);
+        </script></body></html>"""
+        logs = []
+        with patch("autotik.tiktok.wait_for", side_effect=lambda page, fn, control, seconds=30:
+                   self.real_wait(page, fn, control, min(seconds, 5))):
+            result = tiktok.ensure_public_account(self.page, self.control, logs.append)
+        self.assertFalse(result)
+        self.assertTrue(self.page.evaluate("window.confirmed"))
+        self.assertFalse(bool(self.page.evaluate("window.cancelled")))
+        self.assertEqual(self.page.locator("#privToggle").get_attribute("aria-checked"), "false")
+
+    def test_ensure_public_account_skips_click_when_already_public(self):
+        self.setting_html = """<html><body>
+        <div class='row'>
+            <span>Private account</span>
+            <input id='privCheck' type='checkbox' onchange="window.clicked=true">
+        </div></body></html>"""
+        result = tiktok.ensure_public_account(self.page, self.control, lambda _: None)
+        self.assertFalse(result)
+        self.assertIsNone(self.page.evaluate("window.clicked"))
 
 
 if __name__ == "__main__":

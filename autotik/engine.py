@@ -394,11 +394,24 @@ class Engine:
                     if isinstance(identity, dict) and identity.get("username"):
                         info = dict(account.get("info", {}), **identity)
                         self.store.update(key, info=info)
+                        account = self.store.account(key)
                     completed("login")
                 elif mode not in ("upload", "upload_photo") and not (mode == "full" and "interact" in done):
                     # Upload checks the Studio session directly, without relying on feed icons.
                     stage = "session"
                     tiktok.require_login(page, self.control)
+                if mode not in ("login", "manual") and not progress.get("public_checked") and (has_actions or mode == "info"):
+                    stage = "privacy"
+                    is_private = tiktok.ensure_public_account(
+                        page, self.control, report,
+                        known_private=account.get("info", {}).get("is_private"),
+                    )
+                    if isinstance(is_private, bool):
+                        info = dict(account.get("info", {}), is_private=is_private)
+                        self.store.update(key, info=info)
+                        account = self.store.account(key)
+                    progress["public_checked"] = True
+                    self.store.checkpoint(job, progress)
                 self.control.boundary()
                 def run_upload_step(claim_id, upload_key, settle_key, settle_progress_key, kind):
                     nonlocal stage, submitted, unconfirmed_submit
@@ -472,12 +485,16 @@ class Engine:
                 self.control.boundary()
                 stage = "info"
                 try:
-                    info = tiktok.account_info(page, self.control)
+                    info = dict(tiktok.account_info(page, self.control) or {})
                     previous = account.get("info", {})
                     if previous.get("username") == info.get("username"):
                         for field in ("user_id", "created_date", "name", "avatar"):
                             if previous.get(field) and not info.get(field):
                                 info[field] = previous[field]
+                        if "is_private" not in info and isinstance(previous.get("is_private"), bool):
+                            info["is_private"] = previous["is_private"]
+                    elif "is_private" not in info and isinstance(previous.get("is_private"), bool):
+                        info["is_private"] = previous["is_private"]
                     if not info.get("created_date") and info.get("user_id"):
                         created = tiktok.creation_date_from_user_id(info["user_id"])
                         if created:

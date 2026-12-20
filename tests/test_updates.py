@@ -190,8 +190,10 @@ class ResumeTests(unittest.TestCase):
     def setUp(self):
         self.socket_patch = patch("autotik.browser.browser_socket", side_effect=lambda endpoint: endpoint)
         self.finish_patch = patch("autotik.engine.tiktok.finish_upload")
+        self.privacy_patch = patch("autotik.engine.tiktok.ensure_public_account", return_value=False)
         self.socket_patch.start()
         self.finish_patch.start()
+        self.privacy_patch.start()
         self.temp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.temp.name) / "data.db")
         self.store.import_accounts([parse_account("id|mail@example.com|password")])
@@ -205,6 +207,7 @@ class ResumeTests(unittest.TestCase):
     def tearDown(self):
         self.socket_patch.stop()
         self.finish_patch.stop()
+        self.privacy_patch.stop()
         self.store.close()
         self.temp.cleanup()
 

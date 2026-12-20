@@ -259,10 +259,19 @@ def has_tiktok_id(row):
     return str(row["info"].get("username") or "").strip().lstrip("@") not in ("", "--")
 
 
+def privacy_label(info):
+    value = info.get("is_private") if isinstance(info, dict) else None
+    if value is True:
+        return "Riêng tư"
+    if value is False:
+        return "Công khai"
+    return "—"
+
+
 class AccountModel(QAbstractTableModel):
     HEADERS = ["Chọn", "Avatar", "Profile", "ID nhập", "Email đăng nhập", "TikTok ID", "ID số",
                "Follower", "Following", "Tổng tim", "Proxy", "Trạng thái", "Cập nhật", "Quy trình", "Mở/Đóng",
-               "Video hôm nay", "Ngày tạo TK", "Nhóm"]
+               "Video hôm nay", "Ngày tạo TK", "Nhóm", "Chế độ TK"]
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -326,7 +335,7 @@ class AccountModel(QAbstractTableModel):
             if value is None or (low is not None and value < low) or (high is not None and value > high):
                 return False
         return not self.query or self.query in " ".join(str(row.get(k, "")) for k in
-            ("account_id", "email", "profile_name", "status")).lower() or self.query in str(row["info"].get("username", "")).lower()
+            ("account_id", "email", "profile_name", "status")).lower() or self.query in str(row["info"].get("username", "")).lower() or self.query in privacy_label(row["info"]).lower()
 
     def apply_filter(self, query=None):
         if query is not None:
@@ -393,6 +402,16 @@ class AccountModel(QAbstractTableModel):
         if role == Qt.ToolTipRole and col == 10:
             proxy = parse_proxy(row["proxy"], allow_empty=True)
             return proxy.display_name if proxy.raw else "Chưa gán"
+        if role == Qt.ToolTipRole and col == 18:
+            state = info.get("is_private")
+            return "Tài khoản đang để chế độ riêng tư" if state is True else "Tài khoản đang để công khai" if state is False else "Chưa kiểm tra chế độ riêng tư"
+        if role == Qt.ForegroundRole and col == 18:
+            state = info.get("is_private")
+            if state is True:
+                return QColor(TOKENS[self.parent().settings["theme"]]["warn"])
+            if state is False:
+                return QColor(TOKENS[self.parent().settings["theme"]]["ok"])
+            return None
         if role != Qt.DisplayRole:
             return None
         proxy = parse_proxy(row["proxy"], allow_empty=True)
@@ -405,7 +424,8 @@ class AccountModel(QAbstractTableModel):
                   WORKFLOWS.get(row.get("workflow"), WORKFLOWS["full"]),
                   ("Cần khôi phục" if row.get("creation_pending") or "chưa được xác nhận" in row["status"] else "Chưa tạo") if not row["profile_id"] else "Đang chạy" if row["profile_id"] in self.busy_profiles
                   else "Đóng" if row["profile_id"] in self.open_profiles else "Mở", row.get("videos_today", 0),
-                  info.get("created_date") or "—", self.groups.get(row.get("group_id"), "Chưa phân nhóm")]
+                  info.get("created_date") or "—", self.groups.get(row.get("group_id"), "Chưa phân nhóm"),
+                  privacy_label(info)]
         return str(values[col])
 
 
@@ -620,8 +640,10 @@ class MainWindow(QMainWindow):
         self.table.horizontalHeader().moveSection(15, 4)
         self.table.setColumnWidth(16, 125)
         self.table.setColumnWidth(17, 150)
+        self.table.setColumnWidth(18, 105)
         self.table.horizontalHeader().moveSection(16, 7)
-        for col in [*range(1, 14), 15, 16, 17]:
+        self.table.horizontalHeader().moveSection(18, 8)
+        for col in [*range(1, 14), 15, 16, 17, 18]:
             action = self.columns_menu.addAction(self.model.HEADERS[col])
             action.setCheckable(True)
             action.setChecked(col not in self.settings["hidden_columns"])
@@ -1692,6 +1714,7 @@ class MainWindow(QMainWindow):
                 "Profile: " + (a["profile_name"] or "Chưa gắn"), "Proxy: " + (spec.display_name if spec.raw else "Chưa gán"),
                 "Link xoay: " + ("Đã lưu riêng trong app" if spec.rotate_url else "Chưa có"),
                 "Đăng nhập: " + ("Đã đăng nhập" if has_tiktok_id(a) else "Chưa có TikTok ID"),
+                "Chế độ TK: " + ("Chưa rõ" if privacy_label(a["info"]) == "—" else privacy_label(a["info"])),
                 "Trạng thái: " + a["status"]]))
         except AppError as exc:
             self.error(str(exc))

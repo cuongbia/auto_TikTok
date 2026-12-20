@@ -234,10 +234,20 @@ def _page_username(page):
                 return match.group(1)
         except BrowserError:
             pass
+    data = web._read_hydration(page)
+    if isinstance(data, dict):
+        scope = data.get("__DEFAULT_SCOPE__", {})
+        for candidate in (
+            scope.get("webapp.user-detail", {}).get("userInfo", {}).get("user", {}).get("uniqueId"),
+            scope.get("webapp.app-context", {}).get("user", {}).get("uniqueId"),
+        ):
+            name = str(candidate or "").strip().lstrip("@")
+            if name:
+                return name
     return ""
 
 
-def profile_identity(page, control, report, settle):
+def profile_identity(page, control, report, settle, require_profile_session=False):
     if settle:
         remaining = random.randint(*LOGIN_SETTLE_RANGE)
         while remaining > 0:
@@ -245,7 +255,7 @@ def profile_identity(page, control, report, settle):
             step = min(5, remaining)
             control.wait(step)
             remaining -= step
-    if not settle:
+    if not settle and not require_profile_session:
         existing = _page_username(page)
         if existing:
             report("[100%] Đã có phiên đăng nhập sẵn")
@@ -254,17 +264,32 @@ def profile_identity(page, control, report, settle):
     try:
         _goto(page, PROFILE_URL, timeout=45000)
     except NeedsManual:
-        if not settle and authenticated(page):
+        if not settle and not require_profile_session and authenticated(page):
             report("[100%] Đã có phiên đăng nhập; bỏ qua tải /profile chậm")
             return {}
         raise
-    web.wait_for(page, lambda: bool(_page_username(page)) or "/login" in urlsplit(page.url).path.lower()
-                 or "2sv" in page.url or email_method(page) or otp_boxes(page), control, 15)
+    web.wait_for(
+        page,
+        lambda: bool(_page_username(page))
+        or "/login" in urlsplit(page.url).path.lower()
+        or "2sv" in page.url
+        or email_method(page)
+        or otp_boxes(page)
+        or (require_profile_session and web.visible(page, ["input[type='password']"])),
+        control,
+        15,
+    )
     control.wait(2)
     web.challenge(page)
-    if "/login" in urlsplit(page.url).path.lower() or "2sv" in page.url or email_method(page) or otp_boxes(page):
+    if ("/login" in urlsplit(page.url).path.lower()
+            or "2sv" in page.url
+            or email_method(page)
+            or otp_boxes(page)
+            or web.visible(page, ["input[type='password']"])):
         raise NeedsManual("TikTok yêu cầu đăng nhập lại khi mở /profile; giữ profile để kiểm tra.")
     username = _page_username(page)
+    if require_profile_session and not username and not authenticated(page):
+        raise NeedsManual("Không tìm thấy form email/mật khẩu và chưa xác nhận được tài khoản đã đăng nhập tại /profile; giữ profile để kiểm tra.")
     report("[100%] Đã đăng nhập và kiểm tra trang cá nhân")
     return {"username": username} if username else {}
 
@@ -280,11 +305,12 @@ def login(page, account, settings, control, report, provider_factory):
                                    "a:has-text('Email / Username')", "a:has-text('Email/Tên người dùng')"])
         if method:
             _click_control(method)
-        password = web.wait_for(page, lambda: web.visible(page, ["input[type='password']"]), control, 15)
+            password = web.wait_for(page, lambda: web.visible(page, ["input[type='password']"]), control, 15)
     username = web.visible(page, ["input[name='username']", "input[type='email']", "input[placeholder*='Email']",
                                  "input[placeholder*='tên người dùng']", "input[placeholder*='username']"])
     if not username or not password:
-        raise NeedsManual("Không tìm thấy form email/mật khẩu như app tham khảo; giữ profile để kiểm tra.")
+        report("[80%] Không thấy ô nhập tài khoản/mật khẩu; thử vào tiktok.com/profile để lấy thông tin")
+        return profile_identity(page, control, report, settle=False, require_profile_session=True)
     report("[40%] Nhập email và mật khẩu TikTok")
     type_value(username, account["email"], control)
     control.wait(random.uniform(.4, .8))

@@ -4,6 +4,7 @@ import json
 import random
 import re
 import time
+from urllib.parse import urlsplit
 from playwright.sync_api import Error as BrowserError
 
 from .mail import mail_provider
@@ -11,6 +12,7 @@ from .models import AppError, NeedsManual
 
 LOGIN_URL = "https://www.tiktok.com/login/phone-or-email/email"
 HOME_URL = "https://www.tiktok.com/foryou"
+SETTINGS_URL = "https://www.tiktok.com/setting"
 UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload?from=webapp"
 
 
@@ -190,6 +192,40 @@ def _read_hydration(page):
     return {}
 
 
+def _extract_private_flag(user):
+    if not isinstance(user, dict):
+        return None
+    for key in ("privateAccount", "secret", "isPrivate", "is_private"):
+        if key in user:
+            value = user[key]
+            if isinstance(value, bool):
+                return value
+            if value in (0, 1):
+                return bool(value)
+    return None
+
+
+def _hydration_private_state(data, username="", own_only=False):
+    scope = data.get("__DEFAULT_SCOPE__", {}) if isinstance(data, dict) else {}
+    target = str(username or "").strip().lstrip("@").lower()
+    if not own_only:
+        detail_user = scope.get("webapp.user-detail", {}).get("userInfo", {}).get("user", {})
+        if isinstance(detail_user, dict):
+            uid = str(detail_user.get("uniqueId") or "").strip().lower()
+            if not target or uid == target:
+                flag = _extract_private_flag(detail_user)
+                if flag is not None:
+                    return flag
+    ctx_user = scope.get("webapp.app-context", {}).get("user", {})
+    if isinstance(ctx_user, dict):
+        uid = str(ctx_user.get("uniqueId") or "").strip().lower()
+        if not target or not uid or uid == target:
+            flag = _extract_private_flag(ctx_user)
+            if flag is not None:
+                return flag
+    return None
+
+
 def _apply_hydration(result, data, username):
     scope = data.get("__DEFAULT_SCOPE__", {}) if isinstance(data, dict) else {}
     detail = scope.get("webapp.user-detail", {}).get("userInfo", {})
@@ -206,6 +242,9 @@ def _apply_hydration(result, data, username):
         avatar = user.get("avatarThumb") or user.get("avatarMedium") or user.get("avatarLarger") or ""
         if avatar:
             result["avatar"] = avatar
+        private_flag = _extract_private_flag(user)
+        if private_flag is not None:
+            result["is_private"] = private_flag
         if isinstance(stats, dict):
             for field, sources in (("followers", ("followerCount",)), ("following", ("followingCount",)), ("likes", ("heartCount", "heart"))):
                 for source in sources:
@@ -223,6 +262,300 @@ def _apply_hydration(result, data, username):
             result["created_date"] = created
         if ctx_user.get("nickName") and not result.get("name"):
             result["name"] = ctx_user["nickName"]
+        private_flag = _extract_private_flag(ctx_user)
+        if private_flag is not None and "is_private" not in result:
+            result["is_private"] = private_flag
+    return False
+
+
+_PRIVATE_SWITCH_SELECTOR = (
+    "[role='switch'], input[type='checkbox'], [aria-checked='true'], [aria-checked='false'], "
+    "button[class*='Switch'], div[class*='SwitchWrapper'], div[class*='Switch'], "
+    "label[class*='Switch'], div[class*='Toggle'], button[class*='Toggle']"
+)
+
+
+def _switch_candidates(scope):
+    found = []
+    try:
+        loc = scope.locator(_PRIVATE_SWITCH_SELECTOR)
+        count = min(loc.count(), 16)
+        for i in range(count):
+            item = loc.nth(i)
+            try:
+                usable = item.evaluate("""el => {
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden') return false;
+                    if (el.tagName === 'INPUT' && el.type === 'checkbox') {
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width > 0 && rect.height > 0) return true;
+                        const host = el.closest('label, [role=switch], [class*=Switch], [class*=switch], [class*=Toggle], [class*=toggle]') || el.parentElement;
+                        if (!host) return false;
+                        const hRect = host.getBoundingClientRect();
+                        return hRect.width >= 16 && hRect.height >= 12;
+                    }
+                    const rect = el.getBoundingClientRect();
+                    return rect.width >= 16 && rect.height >= 12 && rect.width <= 120 && rect.height <= 64;
+                }""")
+            except BrowserError:
+                continue
+            if usable:
+                found.append(item)
+    except BrowserError:
+        return []
+    return found
+
+
+def _find_private_switch(page):
+    frames = [page]
+    try:
+        frames.extend(f for f in page.frames if f != page.main_frame)
+    except BrowserError:
+        pass
+    direct_selectors = (
+        "[data-e2e='private-account-switch']",
+        "[data-e2e='private-account-toggle']",
+        "[data-e2e*='private-account'] [role='switch']",
+        "[data-e2e*='private-account'] input[type='checkbox']",
+        "[data-e2e*='private'] [role='switch']",
+        "[data-e2e*='private'] input[type='checkbox']",
+    )
+    for frame in frames:
+        for selector in direct_selectors:
+            try:
+                loc = frame.locator(selector)
+                for i in range(min(loc.count(), 4)):
+                    item = loc.nth(i)
+                    if item.is_visible() or item.evaluate("el => el.tagName === 'INPUT' && el.type === 'checkbox'"):
+                        return item
+            except BrowserError:
+                continue
+        try:
+            labels = frame.get_by_text(re.compile(r"^\s*(Tài khoản riêng tư|Private account)\s*$", re.I))
+            for i in range(min(labels.count(), 8)):
+                lbl = labels.nth(i)
+                try:
+                    if not lbl.is_visible():
+                        continue
+                except BrowserError:
+                    continue
+                for depth in range(1, 6):
+                    ancestor = lbl.locator("xpath=" + "/".join([".."] * depth))
+                    try:
+                        text_len = ancestor.evaluate("el => (el.innerText || '').length")
+                    except BrowserError:
+                        break
+                    if text_len > 600:
+                        break
+                    candidates = _switch_candidates(ancestor)
+                    if len(candidates) == 1:
+                        return candidates[0]
+                    if len(candidates) > 1:
+                        # Prefer a single input[type=checkbox] or [role=switch] inside the same control wrapper.
+                        primary = []
+                        for c in candidates:
+                            try:
+                                if c.evaluate("el => el.getAttribute('role') === 'switch' || (el.tagName === 'INPUT' && el.type === 'checkbox')"):
+                                    primary.append(c)
+                            except BrowserError:
+                                continue
+                        if len(primary) == 1:
+                            return primary[0]
+                        break
+        except BrowserError:
+            continue
+    return None
+
+
+def _switch_state(switch):
+    try:
+        return switch.evaluate("""el => {
+            const read = node => {
+                if (!node) return null;
+                if (node.tagName === 'INPUT' && node.type === 'checkbox') return Boolean(node.checked);
+                const ac = node.getAttribute('aria-checked');
+                if (ac === 'true') return true;
+                if (ac === 'false') return false;
+                const ap = node.getAttribute('aria-pressed');
+                if (ap === 'true') return true;
+                if (ap === 'false') return false;
+                const ds = (node.getAttribute('data-state') || node.getAttribute('data-checked') || '').toLowerCase();
+                if (['checked', 'on', 'true'].includes(ds)) return true;
+                if (['unchecked', 'off', 'false'].includes(ds)) return false;
+                return null;
+            };
+            const direct = read(el);
+            if (direct !== null) return direct;
+            const nested = el.querySelector("input[type='checkbox'], [role='switch'], [aria-checked]");
+            const nestedState = read(nested);
+            if (nestedState !== null) return nestedState;
+            const host = el.closest("[role='switch'], [aria-checked], label");
+            const hostState = read(host);
+            if (hostState !== null) return hostState;
+            const cls = String(el.className || '');
+            if (/(?:^|[-_ ])(unchecked|off|inactive)(?:$|[-_ ])/i.test(cls)) return false;
+            if (/(?:^|[-_ ])(checked|active|selected|on)(?:$|[-_ ])/i.test(cls)) return true;
+            return null;
+        }""")
+    except BrowserError:
+        return None
+
+
+def _click_switch(switch):
+    try:
+        switch.scroll_into_view_if_needed(timeout=3000)
+    except BrowserError:
+        pass
+    try:
+        if switch.is_visible():
+            switch.click(timeout=5000)
+            return True
+    except BrowserError:
+        pass
+    try:
+        switch.evaluate("""el => {
+            const target = el.closest("label, [role='switch'], button, [class*=Switch], [class*=Toggle]") || el;
+            target.click();
+        }""")
+        return True
+    except BrowserError:
+        return False
+
+
+def _confirm_public_modal(page):
+    frames = [page]
+    try:
+        frames.extend(f for f in page.frames if f != page.main_frame)
+    except BrowserError:
+        pass
+    confirm_re = re.compile(
+        r"^(Xác nhận|Chuyển đổi|Chuyển|Tắt|Tiếp tục|Switch|Confirm|Turn off|Continue|Switch to public)$",
+        re.I,
+    )
+    cancel_re = re.compile(r"^(Hủy|Huỷ|Cancel|Đóng|Close)$", re.I)
+    for frame in frames:
+        try:
+            dialogs = frame.locator("[role='dialog'], [aria-modal='true'], div[class*='Modal'], div[class*='Dialog']")
+            for i in range(min(dialogs.count(), 8)):
+                dialog = dialogs.nth(i)
+                try:
+                    if not dialog.is_visible():
+                        continue
+                    body = dialog.inner_text(timeout=1000)
+                except BrowserError:
+                    continue
+                if not re.search(r"công khai|public|riêng tư|private", body, re.I):
+                    continue
+                buttons = dialog.locator("button, [role='button']")
+                for j in range(min(buttons.count(), 10)):
+                    btn = buttons.nth(j)
+                    try:
+                        if not btn.is_visible():
+                            continue
+                        label = re.sub(r"\s+", " ", btn.inner_text(timeout=800)).strip()
+                    except BrowserError:
+                        continue
+                    if not label or cancel_re.match(label):
+                        continue
+                    if confirm_re.match(label):
+                        try:
+                            btn.click(timeout=5000)
+                            return True
+                        except BrowserError:
+                            try:
+                                btn.evaluate("el => el.click()")
+                                return True
+                            except BrowserError:
+                                continue
+        except BrowserError:
+            continue
+    return False
+
+
+def ensure_public_account(page, control, report, known_private=None):
+    """Ensure the signed-in TikTok account is public before running non-login workflows.
+
+    Returns False when the account is confirmed public. Raises NeedsManual if the account is
+    not logged in or the Private Account toggle cannot be verified/disabled.
+    """
+    if known_private is not True:
+        live_private = _hydration_private_state(_read_hydration(page), own_only=True)
+        if live_private is False:
+            return False
+    report("Kiểm tra chế độ riêng tư trong Cài đặt TikTok...")
+    try:
+        page.goto(SETTINGS_URL, wait_until="commit", timeout=60000)
+    except BrowserError:
+        raise NeedsManual("TikTok không phản hồi kịp khi mở trang Cài đặt riêng tư. Kiểm tra mạng hoặc proxy.") from None
+
+    def settings_login_required():
+        path = urlsplit(page.url or "").path.lower()
+        return "/login" in path or visible(page, ["input[type='password']"]) is not None
+
+    scrolled = False
+    started = time.monotonic()
+
+    def ready_or_login():
+        nonlocal scrolled
+        if settings_login_required():
+            return "login"
+        switch = _find_private_switch(page)
+        if switch is not None:
+            return switch
+        if not scrolled and time.monotonic() - started >= 6:
+            scrolled = True
+            nav = visible(page, [
+                "text=/^Quyền riêng tư$/i",
+                "text=/^Privacy$/i",
+                "[data-e2e='privacy-nav']",
+            ])
+            if nav:
+                try:
+                    nav.click(timeout=3000)
+                except BrowserError:
+                    pass
+            try:
+                page.evaluate("window.scrollBy(0, 320)")
+            except BrowserError:
+                pass
+        return None
+
+    report("Chờ nút Tài khoản riêng tư hiển thị trong Cài đặt...")
+    found = wait_for(page, ready_or_login, control, 35)
+    if found == "login":
+        raise NeedsManual("Tài khoản chưa đăng nhập khi kiểm tra cài đặt riêng tư. Chạy đăng nhập trước.")
+    if found is None:
+        raise NeedsManual("Không thấy nút Tài khoản riêng tư trong Cài đặt TikTok sau khi chờ; kiểm tra thủ công.")
+
+    state = _switch_state(found)
+    if state is None:
+        raise NeedsManual("Không xác định được trạng thái nút Tài khoản riêng tư trong Cài đặt; kiểm tra thủ công.")
+    if state is False:
+        report("Tài khoản đang ở chế độ công khai")
+        return False
+
+    report("Tài khoản đang để riêng tư; đang tắt chế độ riêng tư...")
+    if not _click_switch(found):
+        raise NeedsManual("Không bấm được nút tắt Tài khoản riêng tư; kiểm tra thủ công.")
+
+    confirmed_dialog = False
+
+    def turned_off():
+        nonlocal confirmed_dialog
+        if not confirmed_dialog and _confirm_public_modal(page):
+            confirmed_dialog = True
+        current = _find_private_switch(page)
+        if current is None:
+            return False
+        return _switch_state(current) is False
+
+    if not wait_for(page, turned_off, control, 15):
+        raise NeedsManual("Chưa tắt được chế độ Tài khoản riêng tư trong Cài đặt TikTok; kiểm tra thủ công.")
+    control.wait(1.5)
+    latest = _find_private_switch(page)
+    if latest is not None and _switch_state(latest) is True:
+        raise NeedsManual("TikTok tự bật lại chế độ Tài khoản riêng tư sau khi tắt; kiểm tra thủ công.")
+    report("Đã tắt chế độ riêng tư (chuyển sang công khai)")
     return False
 
 
@@ -264,6 +597,10 @@ def account_info(page, control):
         name = visible(page, ["[data-e2e='user-subtitle']"])
         if not result.get("name") and name:
             result["name"] = name.inner_text().strip()
+        if "is_private" not in result:
+            if visible(page, ["[data-e2e='private-account']", "text=/This account is private/i",
+                              "text=/Tài khoản này là riêng tư/i", "text=/Tài khoản riêng tư/i"]):
+                result["is_private"] = True
         if not result.get("created_date") and result.get("user_id"):
             created = creation_date_from_user_id(result["user_id"])
             if created:

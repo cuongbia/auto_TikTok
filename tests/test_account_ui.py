@@ -447,7 +447,7 @@ class AccountUITests(unittest.TestCase):
         self.store.update(b["key"], info={"followers": 500, "likes": 220}, proxy="gateway.example:80")
         w.refresh()
         self.assertEqual(w.model.index(0, 11).data(), "Đã đăng nhập")
-        self.assertEqual(len(w.columns_menu.actions()), 16)
+        self.assertEqual(len(w.columns_menu.actions()), 17)
         w.columns_menu.actions()[0].trigger()
         self.assertTrue(w.table.isColumnHidden(1))
         self.assertEqual(self.store.settings()["hidden_columns"], [1])
@@ -601,6 +601,19 @@ class AccountUITests(unittest.TestCase):
             self.window.delete_profile([account])
         question.assert_called_once()
         self.assertIsNotNone(self.store.account(account["key"]))
+
+    def test_privacy_column_shows_private_public_and_unknown_and_is_searchable(self):
+        w = self.window
+        a, b, c = self.store.accounts()
+        self.store.update(a["key"], info={"username": "priv", "is_private": True})
+        self.store.update(b["key"], info={"username": "pub", "is_private": False})
+        w.refresh()
+        self.assertEqual(w.model.index(0, 18).data(), "Riêng tư")
+        self.assertEqual(w.model.index(1, 18).data(), "Công khai")
+        self.assertEqual(w.model.index(2, 18).data(), "—")
+        w.search.setText("riêng tư")
+        self.assertEqual([r["key"] for r in w.model.rows], [a["key"]])
+        w.search.setText("")
 
 
 if __name__ == "__main__":
