@@ -147,9 +147,9 @@ def interact(page, settings, control, report, progress=None, save_progress=None)
     report(f"Đã xem {watched} video; bấm tim {likes}; gửi bình luận {comments}")
 
 
-def upload(page, files, caption, kind, control, report, on_submit):
+def upload(page, files, caption, kind, control, report, on_submit, sound=None):
     from .publishing import upload as reference_upload
-    return reference_upload(page, files, caption, kind, control, report, on_submit)
+    return reference_upload(page, files, caption, kind, control, report, on_submit, sound)
 
 
 def finish_upload(page, control, report, progress, save_progress):

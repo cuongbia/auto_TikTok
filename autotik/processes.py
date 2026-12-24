@@ -30,6 +30,36 @@ def _query(pid):
         kernel.CloseHandle(handle)
 
 
+def terminate_process(identity, timeout_ms=5000):
+    """End exactly the browser this app launched (same PID and creation time)."""
+    if os.name != "nt" or not identity:
+        return False
+    pid = identity.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    kernel.OpenProcess.restype = wt.HANDLE
+    kernel.GetProcessTimes.argtypes = [wt.HANDLE] + [ctypes.POINTER(wt.FILETIME)] * 4
+    kernel.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+    kernel.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+    kernel.WaitForSingleObject.restype = wt.DWORD
+    kernel.CloseHandle.argtypes = [wt.HANDLE]
+    handle = kernel.OpenProcess(0x0001 | 0x1000 | 0x100000, False, pid)
+    if not handle:
+        return ctypes.get_last_error() == 87
+    try:
+        created, exited, system, user = (wt.FILETIME() for _ in range(4))
+        if not kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(system), ctypes.byref(user)):
+            return False
+        if ((created.dwHighDateTime << 32) | created.dwLowDateTime) != identity.get("created"):
+            return True  # PID reused: the original browser is already gone.
+        kernel.TerminateProcess(handle, 1)
+        return kernel.WaitForSingleObject(handle, timeout_ms) == 0
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def capture_process(pid):
     try:
         pid = int(pid)

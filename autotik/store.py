@@ -17,6 +17,7 @@ class Store:
         self.guard = threading.RLock()
         self.creating_profiles = set()
         self.closing_owners = set()
+        self.cleanup_failures = {}
         self.proxy_aliases = {}
         self.db = sqlite3.connect(str(path), check_same_thread=False, timeout=15)
         self.db.row_factory = sqlite3.Row
@@ -33,6 +34,9 @@ class Store:
                 proxy_secret TEXT NOT NULL DEFAULT '', info TEXT NOT NULL DEFAULT '{}',
                 status TEXT NOT NULL DEFAULT 'Sẵn sàng', media_dir TEXT NOT NULL DEFAULT '');
             CREATE UNIQUE INDEX IF NOT EXISTS account_profile ON accounts(profile_id) WHERE profile_id != '';
+            CREATE TABLE IF NOT EXISTS trash(key TEXT PRIMARY KEY, account_id TEXT,
+                email TEXT UNIQUE COLLATE NOCASE, profile_id TEXT, profile_name TEXT, data TEXT,
+                deleted_at TEXT DEFAULT CURRENT_TIMESTAMP);
             CREATE TABLE IF NOT EXISTS proxies(key TEXT PRIMARY KEY, secret TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS leases(resource TEXT PRIMARY KEY, owner TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sessions(profile_id TEXT PRIMARY KEY, cdp TEXT NOT NULL);
@@ -185,6 +189,9 @@ class Store:
         if len({c.email.lower() for c in credentials}) != len(credentials):
             raise AppError("Danh sách có email trùng. Chưa nhập dữ liệu.")
         with self.guard, self.db:
+            trashed = {r[0].lower() for r in self.db.execute("SELECT email FROM trash")}
+            if any(c.email.lower() in trashed for c in credentials):
+                raise AppError("Có tài khoản đang nằm trong Thùng rác. Khôi phục hoặc xóa vĩnh viễn trước khi nhập lại.")
             for c in credentials:
                 secret = self.vault.seal(json.dumps({"password": c.password, "mail_password": c.mail_password, "provider": c.provider}))
                 self.db.execute("""INSERT INTO accounts(key,account_id,email,secret) VALUES(?,?,?,?)
@@ -294,6 +301,7 @@ class Store:
 
     def release(self, owner):
         with self.guard, self.db:
+            self.cleanup_failures.pop(owner, None)
             self.db.execute("DELETE FROM leases WHERE owner=?", (owner,))
 
     def leases(self):
@@ -358,6 +366,7 @@ class Store:
                 if (dict(row) if row else None) != expected.get(pid):
                     return False
             self.db.execute("DELETE FROM leases WHERE owner=?", (owner,))
+            self.cleanup_failures.pop(owner, None)
             for pid in profiles:
                 self.db.execute("DELETE FROM sessions WHERE profile_id=?", (pid,))
                 self.db.execute("UPDATE accounts SET status='Đã gỡ khóa phiên cũ' WHERE profile_id=?", (pid,))
@@ -412,6 +421,78 @@ class Store:
             self.db.execute("DELETE FROM profile_creations WHERE account_key=?", (key,))
             self.db.execute("DELETE FROM accounts WHERE key=?", (key,))
 
+    def move_to_trash(self, keys):
+        """Hide accounts but keep their data and GPM profile so they can be restored."""
+        with self.guard, self.db:
+            moved = 0
+            for key in keys:
+                row = self.db.execute("SELECT * FROM accounts WHERE key=?", (key,)).fetchone()
+                if not row:
+                    continue
+                creation = self.db.execute("SELECT * FROM profile_creations WHERE account_key=?", (key,)).fetchone()
+                data = json.dumps({"account": dict(row), "creation": dict(creation) if creation else None}, ensure_ascii=False)
+                self.db.execute("INSERT OR REPLACE INTO trash(key,account_id,email,profile_id,profile_name,data) VALUES(?,?,?,?,?,?)",
+                                (key, row["account_id"], row["email"], row["profile_id"], row["profile_name"], data))
+                self.db.execute("UPDATE jobs SET state='cancelled',detail='Người dùng đã xóa tài khoản' WHERE account_key=? AND state IN ('queued','update_wait')", (key,))
+                self.db.execute("""DELETE FROM media_claims WHERE account_key=? AND state='reserved' AND (
+                    job_id IN (SELECT id FROM jobs WHERE state='cancelled')
+                    OR (instr(job_id,':')>0 AND substr(job_id,1,instr(job_id,':')-1) IN (SELECT id FROM jobs WHERE state='cancelled')))""", (key,))
+                self.db.execute("DELETE FROM profile_creations WHERE account_key=?", (key,))
+                self.db.execute("DELETE FROM accounts WHERE key=?", (key,))
+                self.db.execute("INSERT INTO events(account_key,message) VALUES(?,?)", (key, "Đã chuyển vào thùng rác " + row["account_id"]))
+                moved += 1
+            return moved
+
+    def trash(self):
+        with self.guard:
+            return [dict(r) for r in self.db.execute(
+                "SELECT key,account_id,email,profile_id,profile_name,datetime(deleted_at,'localtime') AS deleted_at FROM trash ORDER BY deleted_at DESC, rowid DESC")]
+
+    def trashed_profile_ids(self):
+        with self.guard:
+            return {r[0] for r in self.db.execute("SELECT profile_id FROM trash WHERE profile_id!=''")}
+
+    def _insert_row(self, table, row):
+        columns = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+        row = {k: v for k, v in row.items() if k in columns}
+        self.db.execute(f"INSERT INTO {table}({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
+
+    def restore_from_trash(self, keys):
+        with self.guard, self.db:
+            restored = 0
+            for key in keys:
+                entry = self.db.execute("SELECT data FROM trash WHERE key=?", (key,)).fetchone()
+                if not entry:
+                    continue
+                data = json.loads(entry[0])
+                account = dict(data["account"], status="Sẵn sàng")
+                if account.get("group_id") not in self.groups():
+                    account["group_id"] = None
+                try:
+                    self._insert_row("accounts", account)
+                except sqlite3.IntegrityError:
+                    raise AppError("Email hoặc profile này đã được tài khoản khác sử dụng; chưa khôi phục.") from None
+                if data["creation"]:
+                    self._insert_row("profile_creations", data["creation"])
+                self.db.execute("DELETE FROM trash WHERE key=?", (key,))
+                restored += 1
+            return restored
+
+    def purge_from_trash(self, keys, settings):
+        """Permanent delete: queue removal of the GPM profile and forget the account."""
+        purged = 0
+        for key in keys:
+            with self.guard:
+                entry = self.db.execute("SELECT data FROM trash WHERE key=?", (key,)).fetchone()
+                if not entry:
+                    continue
+                account = json.loads(entry[0])["account"]
+                with self.db:
+                    self.db.execute("DELETE FROM trash WHERE key=?", (key,))
+                self.request_profile_delete(account, settings)
+                purged += 1
+        return purged
+
     def request_profile_delete(self, account, settings):
         """Forget the selected row immediately; retain only the GPM deletion target."""
         with self.guard, self.db:
@@ -420,6 +501,7 @@ class Store:
                 return existing[0]
             request = uuid.uuid4().hex
             excluded = [r[0] for r in self.db.execute("SELECT profile_id FROM accounts WHERE key!=? AND profile_id!=''", (account["key"],))]
+            excluded += list(self.trashed_profile_ids() - {account["profile_id"]})
             self.db.execute("""INSERT INTO profile_deletions(id,account_key,account_id,profile_id,profile_name,endpoint,gpm_path,gpm_mode,excluded_ids)
                 VALUES(?,?,?,?,?,?,?,?,?)""", (request, account["key"], account["account_id"], account["profile_id"],
                 account["profile_name"], settings["gpm_url"].rstrip("/"), settings.get("gpm_path", ""), settings.get("gpm_mode", "auto"), json.dumps(excluded)))

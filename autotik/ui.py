@@ -484,7 +484,8 @@ class MainWindow(QMainWindow):
         self.nav = []
         pages = [("Tài khoản", self.accounts_page), ("Quy trình", self.workflow_page),
                  ("Nội dung đăng", self.content_page),
-                 ("Lịch sử", self.history_page), ("Cài đặt", self.settings_page)]
+                 ("Lịch sử", self.history_page), ("Cài đặt", self.settings_page),
+                 ("Thùng rác", self.trash_page)]
         for index, (title, factory) in enumerate(pages):
             nav = button(title, lambda checked=False, i=index: self.navigate(i), "nav")
             nav.setCheckable(True)
@@ -554,6 +555,8 @@ class MainWindow(QMainWindow):
             nav.setChecked(i == index)
         if index == 3:
             self.refresh_history()
+        elif index == 5:
+            self.refresh_trash()
 
     def row(self, *widgets):
         layout = QHBoxLayout()
@@ -1086,6 +1089,13 @@ class MainWindow(QMainWindow):
         form.addRow("Dùng cùng file giữa các tài khoản", self.input("allow_shared_media", "check"))
         form.addRow("Xóa video gốc sau khi xác nhận đăng và chờ 60s", self.input("delete_video_after_post", "check"))
         form.addRow("Xóa ảnh gốc sau khi xác nhận đăng và chờ 60s", self.input("delete_photo_after_post", "check"))
+        sound_toggle = self.input("photo_sound_enabled", "check")
+        sound_names = self.input("photo_sounds", "text")
+        sound_names.setPlaceholderText("Mỗi dòng một tên bài/âm thanh, app chọn ngẫu nhiên. Để trống: lấy ngẫu nhiên từ mục Đề xuất.")
+        form.addRow("Thêm nhạc cho bài ảnh", sound_toggle)
+        form.addRow("Tên nhạc cần tìm", sound_names)
+        sound_toggle.toggled.connect(sound_names.setEnabled)
+        sound_names.setEnabled(sound_toggle.isChecked())
         caption_toggle = self.input("caption_enabled", "check")
         caption_mode = self.input("caption_mode", "combo", [("Nhập thủ công", "manual"), ("Ngẫu nhiên từ mẫu", "templates")])
         caption_manual = self.input("caption", "text")
@@ -1152,6 +1162,59 @@ class MainWindow(QMainWindow):
         self.history_timer.timeout.connect(lambda: self.refresh_history() if self.history.isVisible() else None)
         self.history_timer.start(1000)
         layout.addWidget(self.history, 1)
+
+    def trash_page(self, layout):
+        layout.addWidget(label("Tài khoản đã xóa vẫn giữ dữ liệu và profile GPM. Khôi phục để dùng lại, hoặc xóa vĩnh viễn để xóa cả profile trên GPM.", "subtitle"))
+        layout.addLayout(self.row(button("Khôi phục", self.restore_trash, "primary"),
+                                  button("Xóa vĩnh viễn", lambda: self.purge_trash(False), "danger"),
+                                  button("Dọn sạch thùng rác", lambda: self.purge_trash(True), "danger")))
+        self.trash_table = QTableWidget(0, 4)
+        self.trash_table.setHorizontalHeaderLabels(["Tài khoản", "Email", "Profile", "Xóa lúc"])
+        self.trash_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.trash_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.trash_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.trash_table.horizontalHeader().setStretchLastSection(True)
+        for column, width in enumerate((180, 280, 200)):
+            self.trash_table.setColumnWidth(column, width)
+        layout.addWidget(self.trash_table, 1)
+
+    def refresh_trash(self):
+        entries = self.store.trash()
+        self.trash_table.setRowCount(len(entries))
+        for row, entry in enumerate(entries):
+            for column, field in enumerate(("account_id", "email", "profile_name", "deleted_at")):
+                item = QTableWidgetItem(str(entry[field] or "—"))
+                item.setData(Qt.UserRole, entry["key"])
+                self.trash_table.setItem(row, column, item)
+
+    def selected_trash(self):
+        return [self.trash_table.item(i.row(), 0).data(Qt.UserRole) for i in self.trash_table.selectionModel().selectedRows()]
+
+    def restore_trash(self):
+        keys = self.selected_trash()
+        if not keys:
+            return self.error("Chọn ít nhất một tài khoản trong thùng rác.")
+        try:
+            count = self.store.restore_from_trash(keys)
+        except AppError as exc:
+            return self.error(str(exc))
+        self.refresh()
+        self.refresh_trash()
+        self.statusBar().showMessage(f"Đã khôi phục {count} tài khoản.")
+
+    def purge_trash(self, everything):
+        keys = [e["key"] for e in self.store.trash()] if everything else self.selected_trash()
+        if not keys:
+            return self.error("Thùng rác đang trống." if everything else "Chọn ít nhất một tài khoản trong thùng rác.")
+        if QMessageBox.question(self, "Xóa vĩnh viễn",
+                f"Xóa vĩnh viễn {len(keys)} tài khoản và profile tương ứng trên GPM? Không thể khôi phục.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        count = self.store.purge_from_trash(keys, self.settings)
+        self.refresh()
+        self.refresh_trash()
+        self.statusBar().showMessage(f"Đã xóa vĩnh viễn {count} tài khoản. App tự hoàn tất xóa profile GPM.")
+        QTimer.singleShot(0, self.flush_profile_deletions)
 
     def settings_page(self, layout):
         group, form = self.form_group("Cập nhật online")
@@ -1513,18 +1576,27 @@ class MainWindow(QMainWindow):
             accounts = accounts if accounts is not None else self.selected()
             if not accounts:
                 return
-            if QMessageBox.question(self, "Xóa tài khoản và profile", f"Đồng ý xóa {len(accounts)} tài khoản đã chọn và các profile tương ứng trên GPM?",
+            if QMessageBox.question(self, "Chuyển vào thùng rác", f"Chuyển {len(accounts)} tài khoản đã chọn vào thùng rác? Profile GPM được giữ để khôi phục.",
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
             if self.engine:
                 self.engine.cancel_accounts({a["key"] for a in accounts})
-            for account in accounts:
-                self.store.request_profile_delete(account, self.settings)
+            count = self.store.move_to_trash([a["key"] for a in accounts])
             self.refresh()
-            self.statusBar().showMessage(f"Đã xóa {len(accounts)} tài khoản. App tự hoàn tất xóa profile GPM, không cần khôi phục liên kết.")
-            QTimer.singleShot(0, self.flush_profile_deletions)
+            self.refresh_trash()
+            self.statusBar().showMessage(f"Đã chuyển {count} tài khoản vào thùng rác.")
+            self.close_trashed(accounts)
         except AppError as exc:
             self.error(str(exc))
+
+    def close_trashed(self, accounts):
+        if not any(a["profile_id"] and self.store.session(a["profile_id"]) for a in accounts):
+            return
+        settings = dict(self.settings)
+        task = Task(lambda: Profiles(self.store, settings).close_trashed(accounts))
+        self.tasks.add(task)
+        task.signals.finished.connect(lambda: (self.tasks.discard(task), self.refresh()))
+        QThreadPool.globalInstance().start(task)
 
     def flush_profile_deletions(self):
         if self.closing or self.deletion_busy or self.busy or self.update_pending or self.installing_update:
@@ -1883,7 +1955,7 @@ class MainWindow(QMainWindow):
         menu.addAction("Thêm / đổi proxy", lambda: self.edit_proxy(self.menu_accounts(keys)))
         menu.addAction("Khôi phục liên kết profile", lambda: self.recover_profiles(self.menu_accounts(keys)))
         menu.addAction("Tạo profile còn thiếu", lambda: self.create_missing_profiles(self.menu_accounts(keys)))
-        menu.addAction("Xóa profile khỏi GPM và app", lambda: self.delete_profile(self.menu_accounts(keys)))
+        menu.addAction("Chuyển vào thùng rác", lambda: self.delete_profile(self.menu_accounts(keys)))
         task_keys = set(self.model.checked) or keys
         workflows = menu.addMenu(f"Chạy ngay ({len(task_keys)} tài khoản)")
         targets = self.menu_accounts(task_keys)

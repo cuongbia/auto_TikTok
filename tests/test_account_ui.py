@@ -70,7 +70,7 @@ class AccountUITests(unittest.TestCase):
         self.assertEqual(self.store.job_media(job)[0]["state"], "submitted")
 
     def test_removed_navigation_and_toolbar_and_secret_fields(self):
-        self.assertEqual(self.window.stack.count(), 5)
+        self.assertEqual(self.window.stack.count(), 6)
         self.assertNotIn("Profile và Proxy", [b.text() for b in self.window.nav])
         texts = {b.text() for b in self.window.findChildren(QPushButton)}
         for name in ("Tạo profile", "Gắn profile", "Đăng nhập tự động", "Đăng nhập thủ công", "Lấy thông tin", "Đóng profile đã chọn"):

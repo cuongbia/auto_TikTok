@@ -437,7 +437,11 @@ class Engine:
                             submitted = True
                             unconfirmed_submit = True
                         if upload_key not in done:
-                            tiktok.upload(page, files, caption, kind, self.control, report, on_submit)
+                            extra = {}
+                            if kind == "photo" and self.settings.get("photo_sound_enabled"):
+                                names = [n.strip() for n in self.settings.get("photo_sounds", "").splitlines() if n.strip()]
+                                extra["sound"] = random.choice(names) if names else ""
+                            tiktok.upload(page, files, caption, kind, self.control, report, on_submit, **extra)
                             self.store.media_state(claim_id, "confirmed")
                             completed(upload_key)
                             unconfirmed_submit = False

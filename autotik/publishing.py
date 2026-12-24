@@ -1,4 +1,5 @@
 """Reference Studio flow: file/frame/CDP, caption, Post, Post now, content page."""
+import random
 import re
 import time
 from urllib.parse import urlsplit
@@ -247,16 +248,97 @@ def post_now_target(page, control):
     return None
 
 
-def upload(page, files, caption, kind, control, report, on_submit):
+ADD_SOUND = re.compile(r"^\s*\+?\s*(Thêm âm thanh|Add sounds?)\s*$", re.I)
+SOUND_SEARCH = re.compile(r"Tìm kiếm âm thanh|Tìm âm thanh|Search (for )?sounds?", re.I)
+USE_SOUND = re.compile(r"^\s*(Use|Sử dụng|Dùng)\s*$", re.I)
+
+
+def add_sound_button(page):
+    for frame in scopes(page):
+        for candidates in (frame.get_by_role("button", name=ADD_SOUND), frame.get_by_text(ADD_SOUND)):
+            for target in candidates.all():
+                if target.is_visible():
+                    return target
+    return None
+
+
+def sound_search(page):
+    for frame in scopes(page):
+        box = frame.get_by_placeholder(SOUND_SEARCH)
+        if box.count() and box.first.is_visible():
+            return frame, box.first
+    return None
+
+
+def sound_results(frame):
+    """Visible "Use" buttons with the text of their row, in list order."""
+    results = []
+    for target in frame.get_by_role("button", name=USE_SOUND).all():
+        if target.is_visible() and target.is_enabled():
+            row = target.evaluate("""el => {
+                const own = el.innerText.trim();
+                let box = el.parentElement;
+                while (box && box.innerText.trim() === own) box = box.parentElement;
+                return box ? box.innerText.replace(own, '').trim() : '';
+            }""")
+            results.append((row, target))
+    return results
+
+
+def add_sound(page, term, control, report):
+    """Pick a TikTok sound for a photo post. Empty term: a random suggested sound.
+
+    Raises before anything is posted, so a photo is never published without its sound.
+    """
+    failed = "Chưa thêm được nhạc cho bài ảnh ({}). Chưa gửi bài."
+    term = term.strip()
+    report(f"[91%] Chọn nhạc: {term}" if term else "[91%] Chọn nhạc đề xuất")
     try:
-        return _upload(page, files, caption, kind, control, report, on_submit)
+        opener = web.wait_for(page, lambda: add_sound_button(page), control, 20)
+        if not opener:
+            raise NeedsManual(failed.format("không thấy nút Thêm âm thanh / Add sound"))
+        opener.click(timeout=5000)
+        found = web.wait_for(page, lambda: sound_search(page), control, 20)
+        if not found:
+            raise NeedsManual(failed.format("không mở được hộp Âm thanh"))
+        frame, box = found
+        if not web.wait_for(page, lambda: sound_results(frame), control, 20):
+            raise NeedsManual(failed.format("danh sách âm thanh trống"))
+        if term:
+            suggested = [row for row, _ in sound_results(frame)]
+            box.fill(term)
+            box.press("Enter")
+
+            def searched():
+                results = sound_results(frame)
+                return results if [row for row, _ in results] != suggested else None
+            # An unchanged list may still be the suggestions: never pick from it.
+            if not web.wait_for(page, searched, control, 20):
+                raise NeedsManual(failed.format(f"không có kết quả cho “{term}”"))
+            control.wait(2)  # Let a partially loaded result list settle.
+        results = sound_results(frame)
+        if not results:
+            raise NeedsManual(failed.format(f"không có kết quả cho “{term}”"))
+        row, target = results[0] if term else random.choice(results)
+        control.check()
+        target.click(timeout=5000)
+        if not web.wait_for(page, lambda: sound_search(page) is None, control, 20):
+            raise NeedsManual(failed.format("hộp Âm thanh không đóng sau khi chọn"))
+    except BrowserError:
+        raise NeedsManual(failed.format("lỗi thao tác trên Studio")) from None
+    report("[91%] Đã chọn nhạc: " + " ".join(row.split())[:80])
+
+
+def upload(page, files, caption, kind, control, report, on_submit, sound=None):
+    try:
+        return _upload(page, files, caption, kind, control, report, on_submit, sound)
     except Cancelled:
         # The active CDP connection is still available before the worker shuts down.
         close_upload_tab(page)
         raise
 
 
-def _upload(page, files, caption, kind, control, report, on_submit):
+def _upload(page, files, caption, kind, control, report, on_submit, sound=None):
     report("[75%] Mở TikTok Studio để kiểm tra phiên đăng nhập")
     try:
         page.goto(STUDIO_PHOTO_UPLOAD_URL if kind == "photo" else STUDIO_UPLOAD_URL, wait_until="commit", timeout=60000)
@@ -346,6 +428,9 @@ def _upload(page, files, caption, kind, control, report, on_submit):
 
     if not web.wait_for(page, fill_when_ready, control, 30):
         raise NeedsManual("Không thể điền caption. Kiểm tra popup trên Studio. Chưa gửi lệnh đăng.")
+
+    if kind == "photo" and sound is not None:
+        add_sound(page, sound, control, report)
 
     def ready_post():
         check_login(page)

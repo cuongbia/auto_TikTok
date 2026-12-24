@@ -129,6 +129,7 @@ DEFAULT_SETTINGS = {
     "media_dir": "", "photo_dir": "", "media_kind": "video", "caption_mode": "manual",
     "caption_enabled": True, "hashtags_enabled": True,
     "caption": "", "captions": "", "hashtags": "", "photo_count": 1, "photo_min": 1, "photo_max": 1,
+    "photo_sound_enabled": False, "photo_sounds": "",
     "allow_shared_media": True, "otp_timeout": 120, "theme": "dark",
     "delete_video_after_post": True, "delete_photo_after_post": False,
     "github_repo": "", "github_token": "", "auto_check_updates": True,

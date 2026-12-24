@@ -1,11 +1,16 @@
 """Account/profile lifecycle shared by table buttons and context actions."""
 import uuid
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from .engine import resources_for
 from .gpm import GPM
 from .models import AppError, parse_proxy
 from .lifecycle import stop_profile
+from .processes import terminate_process
+
+# Longer than GPM's 90s start timeout, so a slow open is never mistaken for a dead lease.
+LEASE_FORCE_SECONDS = 180
 
 
 class Profiles:
@@ -61,7 +66,7 @@ class Profiles:
                 if manual:
                     process = processes.get(pid)
                     if (not cdp and not process) or (self.gpm.cdp_state(cdp, process) if process else self.gpm.cdp_state(cdp)) != "closed":
-                        return False
+                        return self._force_release(snapshot, sessions, processes, manual)
                 else:
                     process = processes.get(pid)
                     if process:
@@ -70,9 +75,47 @@ class Profiles:
                         stop_profile(self.gpm, pid, cdp)
             return self.store.release_idle_lease(snapshot, finishing_cleanup=True)
         except Exception:
-            return False
+            try:
+                return self._force_release(snapshot, sessions, processes, manual)
+            except Exception:
+                return False
         finally:
             self.store.end_lease_cleanup(snapshot["owner"])
+
+    def _force_release(self, snapshot, sessions, processes, manual):
+        """Last resort for a lease that can never be confirmed closed, so the proxy is not held forever."""
+        owner = snapshot["owner"]
+        since = self.store.cleanup_failures.setdefault(owner, time.monotonic())
+        if time.monotonic() - since < LEASE_FORCE_SECONDS:
+            return False
+        for pid in (r[8:] for r in snapshot["resources"] if r.startswith("profile:")):
+            cdp, process = sessions.get(pid), processes.get(pid)
+            if not cdp and not process:
+                # Failed open/close left nothing to inspect: require a reachable GPM.
+                self.gpm.profiles()
+                continue
+            state = self.gpm.cdp_state(cdp, process) if process else self.gpm.cdp_state(cdp)
+            if state == "closed":
+                continue
+            # An open manual window is intentional and is never killed.
+            if manual:
+                return False
+            if state == "open" and not (process and terminate_process(process)):
+                return False
+        if not self.store.release_idle_lease(snapshot, finishing_cleanup=True):
+            return False
+        self.store.record_error(snapshot["account_key"], "close",
+                                "Không đóng được Chrome theo cách thường; đã tự gỡ khóa profile/proxy")
+        return True
+
+    def close_trashed(self, accounts):
+        """Best effort: close browsers of accounts that were just moved to the trash."""
+        for account in accounts:
+            if account["profile_id"] and self.store.session(account["profile_id"]):
+                try:
+                    self.close(account)
+                except Exception:
+                    pass  # A running worker closes its own browser after cancellation.
 
     def ensure_profiles(self, accounts):
         self.gpm.ready()
@@ -165,7 +208,7 @@ class Profiles:
             raise AppError("Local API đã đổi so với lần tạo. Kiểm tra đúng GPM trước khi khôi phục.")
         before = set(json.loads(attempt["before_ids"]))
         candidates = []
-        claimed = {a["profile_id"] for a in self.store.accounts() if a["profile_id"]}
+        claimed = {a["profile_id"] for a in self.store.accounts() if a["profile_id"]} | self.store.trashed_profile_ids()
         for profile in profiles:
             if str(profile["id"]) in before | claimed or self._name(profile) != account["account_id"]:
                 continue
@@ -184,6 +227,7 @@ class Profiles:
         profiles = self.gpm.profiles()
         claimed = {a["profile_id"] for a in self.store.accounts() if a["profile_id"]}
         claimed.update(self.store.deleting_profile_ids(self.settings["gpm_url"]))
+        claimed.update(self.store.trashed_profile_ids())
         return [(a, [{"id": str(p["id"]), "name": self._name(p)} for p in profiles
                      if str(p["id"]) not in claimed and self._name(p) == a["account_id"]])
                 for a in accounts if not a["profile_id"] and not self.store.profile_deletion_pending(a["account_id"], self.settings["gpm_url"])]
@@ -278,7 +322,7 @@ class Profiles:
                     raise snapshots[target]
                 client, profiles = snapshots[target]
                 excluded = set(json.loads(request["excluded_ids"]))
-                currently_bound = {a["profile_id"] for a in self.store.accounts() if a["profile_id"]}
+                currently_bound = {a["profile_id"] for a in self.store.accounts() if a["profile_id"]} | self.store.trashed_profile_ids()
                 if request["profile_id"] and request["profile_id"] in currently_bound:
                     raise AppError("Profile đã được gắn sang tài khoản khác; chưa xóa profile ngoài phạm vi đã chọn")
                 excluded.update(currently_bound)
