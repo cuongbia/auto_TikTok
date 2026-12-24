@@ -232,6 +232,61 @@ class Profiles:
                      if str(p["id"]) not in claimed and self._name(p) == a["account_id"]])
                 for a in accounts if not a["profile_id"] and not self.store.profile_deletion_pending(a["account_id"], self.settings["gpm_url"])]
 
+    def sync_from_gpm(self):
+        """Relink accounts to the profiles of this machine's GPM. Never creates or deletes a GPM profile.
+
+        Returns counts plus the GPM profiles that no account in the app uses.
+        """
+        self.gpm.ready()
+        profiles = {str(p["id"]): p for p in self.gpm.profiles()}
+        accounts = self.store.accounts()
+        leased = {r["resource"][8:] for r in self.store.leases() if r["resource"].startswith("profile:")}
+        reserved = self.store.trashed_profile_ids() | self.store.deleting_profile_ids(self.settings["gpm_url"])
+        claimed = {a["profile_id"] for a in accounts if a["profile_id"] in profiles}
+        by_name = {}
+        for pid, profile in profiles.items():
+            if pid not in claimed | reserved:
+                by_name.setdefault(self._name(profile), []).append(pid)
+        names = [a["account_id"] for a in accounts]
+        result = {"linked": 0, "updated": 0, "unmatched": []}
+        for account in accounts:
+            pid = account["profile_id"]
+            if pid not in profiles:
+                # Only an unambiguous exact name is safe to link automatically.
+                candidates = by_name.get(account["account_id"], [])
+                if pid in leased or len(candidates) != 1 or names.count(account["account_id"]) != 1:
+                    result["unmatched"].append(account["account_id"])
+                    continue
+                pid = candidates[0]
+                self.store.relink_profile(account["key"], pid, self._name(profiles[pid]))
+                claimed.add(pid)
+                result["linked"] += 1
+            else:
+                name = self._name(profiles[pid]) or pid
+                if name != account["profile_name"]:
+                    self.store.update(account["key"], profile_name=name)
+                    result["updated"] += 1
+            proxy = self._proxy_of(profiles[pid])
+            if proxy and not account["proxy"]:
+                self.store.update(account["key"], proxy=proxy)
+        # A name already used by an app account or a trashed one is not a new account.
+        known = set(names) | {e["account_id"] for e in self.store.trash()}
+        result["new"] = [{"id": pid, "name": self._name(p) or pid, "proxy": self._proxy_of(p)}
+                         for pid, p in profiles.items()
+                         if pid not in claimed | reserved and self._name(p) not in known]
+        return result
+
+    @staticmethod
+    def _proxy_of(profile):
+        raw = str(profile.get("raw_proxy") or "").strip()
+        for scheme in ("http://", "https://"):
+            if raw.lower().startswith(scheme):
+                raw = raw[len(scheme):]
+        try:
+            return parse_proxy(raw, allow_empty=True).raw
+        except AppError:
+            return ""
+
     def open(self, account, slot=0):
         if not account["profile_id"]:
             raise AppError("Tài khoản chưa có profile. Nhập lại tài khoản để tạo profile.")

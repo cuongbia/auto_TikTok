@@ -588,7 +588,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(cards)
         layout.addLayout(self.row(button("Nhập tài khoản", self.import_accounts, "primary"),
             button("Chọn tất cả", lambda: self.select_all(True)), button("Bỏ chọn", lambda: self.select_all(False)),
-            button("Xuất dữ liệu", self.export_accounts), button("Gỡ khóa cũ", self.unlock_old_leases)))
+            button("Xuất dữ liệu", self.export_accounts), button("Gỡ khóa cũ", self.unlock_old_leases),
+            button("Đồng bộ GPM", self.sync_gpm, tooltip="Gắn lại tài khoản với profile đang có trong GPM trên máy này")))
         self.search = QLineEdit()
         self.search.setPlaceholderText("Tìm ID, email, profile hoặc trạng thái...")
         self.filter_button = button("Bộ lọc", self.edit_filters)
@@ -1489,6 +1490,28 @@ class MainWindow(QMainWindow):
                     p = by_id[account["profile_id"]]
                     self.store.update(account["key"], profile_name=p.get("name") or p.get("profile_name") or p["id"])
         self.async_task(sync, done)
+
+    def sync_gpm(self):
+        if self.busy or self.deletion_busy or self.update_pending or (self.engine and self.engine.running):
+            return self.error("Đợi thao tác hoàn tất và dừng lượt chạy trước khi đồng bộ GPM.")
+        if not self.save_settings(quiet=True):
+            return
+        settings = dict(self.settings)
+        def done(result):
+            added = 0
+            new = result["new"]
+            if new and QMessageBox.question(self, "Đồng bộ GPM",
+                    f"GPM có {len(new)} profile chưa có tài khoản trong app. Thêm vào danh sách?\n"
+                    "Các dòng này chưa có email/mật khẩu; nhập lại tài khoản cùng ID để bổ sung.",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+                added = self.store.add_gpm_accounts(new)
+            self.refresh()
+            text = f"Gắn lại {result['linked']}, cập nhật tên {result['updated']}, thêm mới {added} profile."
+            if result["unmatched"]:
+                text += (f"\n{len(result['unmatched'])} tài khoản không tìm thấy profile trùng tên trong GPM máy này: "
+                         + ", ".join(result["unmatched"][:10]) + ("…" if len(result["unmatched"]) > 10 else ""))
+            QMessageBox.information(self, "Kết quả đồng bộ GPM", text)
+        self.async_task(lambda: Profiles(self.store, settings).sync_from_gpm(), done)
 
     def ensure_idle(self, accounts):
         if self.busy or self.update_pending or (self.engine and self.engine.running):

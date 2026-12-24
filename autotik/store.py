@@ -194,6 +194,12 @@ class Store:
                 raise AppError("Có tài khoản đang nằm trong Thùng rác. Khôi phục hoặc xóa vĩnh viễn trước khi nhập lại.")
             for c in credentials:
                 secret = self.vault.seal(json.dumps({"password": c.password, "mail_password": c.mail_password, "provider": c.provider}))
+                # Fill in a row that "Đồng bộ GPM" listed for this id, keeping its profile.
+                placeholders = list(self.db.execute(
+                    "SELECT key FROM accounts WHERE account_id=? AND email LIKE '%@gpm.local'", (c.account_id,)))
+                if len(placeholders) == 1 and not self.db.execute("SELECT 1 FROM accounts WHERE email=?", (c.email,)).fetchone():
+                    self.db.execute("UPDATE accounts SET email=?,secret=? WHERE key=?", (c.email, secret, placeholders[0][0]))
+                    continue
                 self.db.execute("""INSERT INTO accounts(key,account_id,email,secret) VALUES(?,?,?,?)
                     ON CONFLICT(email) DO UPDATE SET account_id=excluded.account_id,secret=excluded.secret""",
                     (uuid.uuid4().hex, c.account_id, c.email, secret))
@@ -601,6 +607,34 @@ class Store:
                                 (str(profile_id), key))
             except sqlite3.IntegrityError:
                 raise AppError("Profile này đã gắn với tài khoản khác.") from None
+
+    def relink_profile(self, key, profile_id, name):
+        """Point an account at a profile found in this machine's GPM."""
+        with self.guard, self.db:
+            try:
+                self.db.execute("UPDATE accounts SET profile_id=?,profile_name=?,status=? WHERE key=?",
+                                (str(profile_id), name, "Đã đồng bộ từ GPM", key))
+            except sqlite3.IntegrityError:
+                raise AppError("Profile này đã gắn với tài khoản khác.") from None
+            self.db.execute("DELETE FROM profile_creations WHERE account_key=?", (key,))
+
+    def add_gpm_accounts(self, profiles):
+        """List GPM profiles that have no login data yet; importing the same id later fills it in."""
+        added = 0
+        secret = self.vault.seal(json.dumps({"password": "", "mail_password": "", "provider": "webmail"}))
+        with self.guard, self.db:
+            for profile in profiles:
+                key = uuid.uuid4().hex
+                added += self.db.execute("""INSERT OR IGNORE INTO accounts(key,account_id,email,secret,profile_id,profile_name,status)
+                    VALUES(?,?,?,?,?,?,?)""", (key, profile["name"], f"gpm-{profile['id']}@gpm.local", secret,
+                    profile["id"], profile["name"], "Đã đồng bộ từ GPM (chưa có mật khẩu)")).rowcount
+                if profile.get("proxy") and self.db.execute("SELECT 1 FROM accounts WHERE key=?", (key,)).fetchone():
+                    self.update_proxy_in_transaction(key, profile["proxy"])
+        return added
+
+    def update_proxy_in_transaction(self, key, proxy):
+        self._remember_proxy(parse_proxy(proxy, allow_empty=True))
+        self.db.execute("UPDATE accounts SET proxy_secret=? WHERE key=?", (self.vault.seal(proxy), key))
 
     def remove_session(self, profile_id):
         with self.guard, self.db:
